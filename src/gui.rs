@@ -234,6 +234,7 @@ impl Gui {
             }
             if let Ok(q) = std::env::var("TTD_QUERY") {
                 gui.query = q;
+                gui.last_edit = Some(Instant::now());
             }
         }
         gui
