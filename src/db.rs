@@ -9,6 +9,36 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
+/// Days since 1970-01-01 for a civil (proleptic Gregorian) date.
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// "YYYY-MM-DD HH:MM:SSZ" for a unix timestamp.
+pub fn utc_string(secs: i64) -> String {
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
 const MIGRATIONS: &[&str] = &[r#"
 CREATE TABLE profiles(
     id INTEGER PRIMARY KEY,
@@ -482,6 +512,16 @@ fn video_row(r: &rusqlite::Row) -> rusqlite::Result<VideoRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn civil_date_math() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+        assert_eq!(utc_string(0), "1970-01-01 00:00:00Z");
+        assert_eq!(utc_string(1_797_528_432), "2026-12-17 17:27:12Z");
+        let secs = days_from_civil(2024, 2, 29) * 86_400 + 3_661;
+        assert_eq!(utc_string(secs), "2024-02-29 01:01:01Z");
+    }
 
     #[test]
     fn folder_collisions_get_unique_dirs() {

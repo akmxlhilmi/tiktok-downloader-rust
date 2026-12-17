@@ -5,7 +5,7 @@
 **Download engine:** yt-dlp  
 **Media utilities:** FFmpeg and FFprobe  
 **Distribution:** Portable Windows executable and bundled runtime binaries  
-**Status:** Development specification; not an implemented or tested application.
+**Status:** Implemented (v0.1, Rust CLI with inquire menu). End-to-end tested on a public profile with `--limit`; see section 16 for what is still unverified.
 
 ## 1. Project objective
 
@@ -600,38 +600,38 @@ Exclude downloaded media, logs, staging files, local database files, secrets and
 
 ### Phase 1 — Functional CLI MVP
 
-- [ ] Initialize the Rust project and CLI argument parsing.
-- [ ] Resolve TikTok profile URL and exact username input.
-- [ ] Create portable paths and detect bundled dependencies.
-- [ ] Download an accessible profile using yt-dlp with the best-quality policy.
-- [ ] Implement resume, duplicate archive and video-only eligibility checks.
-- [ ] Test enumeration with older posts and mixed video/photo profiles.
-- [ ] Verify media with FFprobe and report results.
+- [x] Initialize the Rust project and CLI argument parsing.
+- [x] Resolve TikTok profile URL and exact username input.
+- [x] Create portable paths and detect bundled dependencies.
+- [x] Download an accessible profile using yt-dlp with the best-quality policy.
+- [x] Implement resume, duplicate archive and video-only eligibility checks.
+- [ ] Test enumeration with older posts and mixed video/photo profiles. (Mixed video/photo verified on the first 12 posts; a full multi-page run is still untested.)
+- [x] Verify media with FFprobe and report results.
 
 ### Phase 2 — Search and selection
 
-- [ ] Evaluate and select an authorized live search provider.
-- [ ] Implement provider abstraction, response models and pagination.
-- [ ] Implement partial username/display-name search and exact username fallback.
-- [ ] Add keyboard-driven result navigation and multiple-profile selection.
-- [ ] Implement recent searches and unavailable-provider handling.
+- [x] Evaluate and select an authorized live search provider. (Brave Search API, `BRAVE_SEARCH_API_KEY`; not yet tested with a live key.)
+- [x] Implement provider abstraction, response models and pagination.
+- [x] Implement partial username/display-name search and exact username fallback.
+- [x] Add keyboard-driven result navigation and multiple-profile selection.
+- [x] Implement recent searches and unavailable-provider handling.
 
 ### Phase 3 — Reliable batch downloading
 
-- [ ] Separate enumeration from per-video download jobs.
-- [ ] Implement SQLite history, persistent queues and archive reconciliation.
-- [ ] Add bounded concurrent workers, rate limiting and retry backoff.
-- [ ] Implement cancellation, resume and retry-failed behavior.
-- [ ] Add staging, verification and safe final file commits.
-- [ ] Add aggregate progress and session summaries.
+- [x] Separate enumeration from per-video download jobs.
+- [x] Implement SQLite history, persistent queues and archive reconciliation.
+- [x] Add bounded concurrent workers, rate limiting and retry backoff.
+- [x] Implement cancellation, resume and retry-failed behavior.
+- [x] Add staging, verification and safe final file commits.
+- [x] Add aggregate progress and session summaries.
 
 ### Phase 4 — Rich terminal UI and release
 
-- [ ] Implement Ratatui/Crossterm interface, if desired after the CLI works.
-- [ ] Add settings, history, logs and dependency update/rollback.
-- [ ] Test Windows paths, process cleanup and portable execution.
-- [ ] Package release executable and approved dependency binaries with licenses.
-- [ ] Write user README, troubleshooting and build instructions.
+- [ ] Implement Ratatui/Crossterm interface, if desired after the CLI works. (Not built; the profile selector uses crossterm directly.)
+- [x] Add settings, history, logs and dependency update/rollback.
+- [x] Test Windows paths, process cleanup and portable execution. (Run from another folder with PATH tools disabled; real Ctrl+C left no orphan processes.)
+- [x] Package release executable and approved dependency binaries with licenses.
+- [x] Write user README, troubleshooting and build instructions.
 
 Build command:
 
