@@ -274,16 +274,6 @@ impl Db {
         Ok(other)
     }
 
-    pub fn recent_profiles(&self, limit: u32) -> Result<Vec<String>> {
-        let mut st = self.conn.prepare(
-            "SELECT username FROM profiles WHERE last_selected_at IS NOT NULL ORDER BY last_selected_at DESC LIMIT ?1",
-        )?;
-        let rows = st
-            .query_map([limit], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
-    }
-
     pub fn add_search(&self, query: &str, provider: &str, keep: u32) -> Result<()> {
         self.conn.execute(
             "INSERT INTO search_history(query, provider, searched_at) VALUES(?1,?2,?3)",
@@ -470,32 +460,55 @@ impl Db {
         Ok(rows)
     }
 
-    pub fn recent_sessions(&self, limit: u32) -> Result<Vec<String>> {
+    pub fn recent_sessions(&self, limit: u32) -> Result<Vec<SessionRow>> {
         let mut st = self.conn.prepare(
-            "SELECT s.id, datetime(s.started_at,'unixepoch','localtime'), s.status, s.discovery_complete,
-                    s.discovered, s.verified, s.already, s.failed, s.cancelled,
-                    (SELECT group_concat('@'||p.username, ' ') FROM session_profiles sp JOIN profiles p ON p.id=sp.profile_id WHERE sp.session_id=s.id)
-             FROM sessions s ORDER BY s.id DESC LIMIT ?1",
+            "SELECT id, datetime(started_at,'unixepoch','localtime'), status,
+                    verified, already, failed, bytes_added
+             FROM sessions ORDER BY id DESC LIMIT ?1",
         )?;
-        let rows = st
+        let mut rows: Vec<SessionRow> = st
             .query_map([limit], |r| {
-                Ok(format!(
-                    "#{:<4} {}  {:<11} {}  discovered {:>4}  new {:>4}  existing {:>4}  failed {:>3}  cancelled {:>3}  {}",
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    if r.get::<_, bool>(3)? { "complete  " } else { "incomplete" },
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, Option<String>>(9)?.unwrap_or_default()
-                ))
+                Ok(SessionRow {
+                    id: r.get(0)?,
+                    started: r.get(1)?,
+                    status: r.get(2)?,
+                    verified: r.get(3)?,
+                    already: r.get(4)?,
+                    failed: r.get(5)?,
+                    bytes: r.get(6)?,
+                    profiles: vec![],
+                })
             })?
             .collect::<rusqlite::Result<_>>()?;
+        let mut st = self.conn.prepare(
+            "SELECT p.username, p.output_dir FROM session_profiles sp JOIN profiles p ON p.id=sp.profile_id
+             WHERE sp.session_id=?1 ORDER BY p.username",
+        )?;
+        for s in &mut rows {
+            s.profiles = st
+                .query_map([s.id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+        }
         Ok(rows)
     }
+
+    pub fn retryable_count(&self) -> Result<i64> {
+        let sql = format!("SELECT COUNT(*) FROM videos WHERE status IN {RETRYABLE}");
+        Ok(self.conn.query_row(&sql, [], |r| r.get(0))?)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionRow {
+    pub id: i64,
+    pub started: String,
+    pub status: String,
+    pub verified: i64,
+    pub already: i64,
+    pub failed: i64,
+    pub bytes: i64,
+    /// (username, output folder name)
+    pub profiles: Vec<(String, String)>,
 }
 
 fn video_row(r: &rusqlite::Row) -> rusqlite::Result<VideoRow> {

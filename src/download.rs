@@ -4,14 +4,13 @@
 use crate::config::{Config, Paths};
 use crate::db::{Counters, Db, MediaInfo, ProfileRow, VideoRow};
 use crate::profile::{Profile, folder_name};
-use crate::tools::{Cancel, Tools, cancel_pair};
+use crate::tools::{Cancel, Tools};
 use crate::verify;
 use crate::ytdlp::{self, Candidate, ErrKind, FlatEntry, JobError, PostKind};
 use anyhow::{Context, Result};
-use indicatif::{HumanBytes, MultiProgress, ProgressBar, ProgressStyle};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -22,12 +21,90 @@ pub struct App {
     pub paths: Arc<Paths>,
     pub tools: Arc<Tools>,
     pub db: Arc<Mutex<Db>>,
+    /// Where progress events go (the GUI); None discards them.
+    pub events: Option<std::sync::mpsc::Sender<Event>>,
 }
 
 impl App {
     pub fn db<R>(&self, f: impl FnOnce(&Db) -> Result<R>) -> Result<R> {
         let guard = self.db.lock().unwrap_or_else(|p| p.into_inner());
         f(&guard)
+    }
+
+    pub fn emit(&self, e: Event) {
+        if let Some(tx) = &self.events {
+            let _ = tx.send(e);
+        }
+    }
+
+    fn log(&self, line: impl Into<String>) {
+        self.emit(Event::Log(line.into()));
+    }
+}
+
+/// Progress reported by the engine to the user interface.
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// A tagged status line such as "[OK] ..." or "[WARN] ...".
+    Log(String),
+    ProfileStarted {
+        username: String,
+    },
+    Scanning {
+        username: String,
+        found: usize,
+    },
+    Queued {
+        username: String,
+        discovered: i64,
+        to_download: usize,
+        already: i64,
+        complete: bool,
+    },
+    JobState {
+        username: String,
+        post_id: String,
+        state: String,
+    },
+    JobProgress {
+        username: String,
+        post_id: String,
+        downloaded: u64,
+        total: Option<u64>,
+        speed: Option<f64>,
+    },
+    JobDone {
+        username: String,
+        post_id: String,
+        ok: bool,
+        bytes: i64,
+    },
+    ProfileFinished {
+        username: String,
+        counters: Counters,
+        complete: bool,
+        error: Option<String>,
+    },
+    BatchFinished {
+        totals: Counters,
+        cancelled: bool,
+        failed: bool,
+        incomplete: bool,
+    },
+}
+
+pub fn human_bytes(b: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = b as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{b} B")
+    } else {
+        format!("{v:.2} {}", UNITS[i])
     }
 }
 
@@ -45,17 +122,7 @@ pub struct BatchResult {
     pub cancelled: bool,
 }
 
-impl BatchResult {
-    pub fn exit_code(&self) -> i32 {
-        if self.cancelled {
-            130
-        } else if self.failed || self.incomplete {
-            1
-        } else {
-            0
-        }
-    }
-}
+impl BatchResult {}
 
 enum Source {
     Enumerate,
@@ -67,19 +134,26 @@ pub async fn run_profiles(
     app: &App,
     profiles: Vec<Profile>,
     opts: &RunOpts,
+    cancel: &Cancel,
 ) -> Result<BatchResult> {
     let jobs = profiles
         .into_iter()
         .map(|p| (p, Source::Enumerate))
         .collect();
-    run(app, jobs, opts).await
+    run(app, jobs, opts, cancel).await
 }
 
 /// Retries failed, cancelled, missing or interrupted videos without re-enumerating.
-pub async fn retry_failed(app: &App, opts: &RunOpts) -> Result<BatchResult> {
+pub async fn retry_failed(app: &App, opts: &RunOpts, cancel: &Cancel) -> Result<BatchResult> {
     let list = app.db(|d| d.profiles_with_retryable())?;
     if list.is_empty() {
-        println!("[OK]   Nothing to retry.");
+        app.log("[OK]   Nothing to retry.");
+        app.emit(Event::BatchFinished {
+            totals: Counters::default(),
+            cancelled: false,
+            failed: false,
+            incomplete: false,
+        });
         return Ok(BatchResult::default());
     }
     let mut jobs = vec![];
@@ -93,20 +167,16 @@ pub async fn retry_failed(app: &App, opts: &RunOpts) -> Result<BatchResult> {
             Source::Retry(rows),
         ));
     }
-    run(app, jobs, opts).await
+    run(app, jobs, opts, cancel).await
 }
 
-async fn run(app: &App, jobs: Vec<(Profile, Source)>, opts: &RunOpts) -> Result<BatchResult> {
-    let (tx, cancel) = cancel_pair();
-    let ctrlc = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            eprintln!("\n[WARN] Cancelling safely... (press Ctrl+C again to force quit)");
-            let _ = tx.send(true);
-            if tokio::signal::ctrl_c().await.is_ok() {
-                std::process::exit(130);
-            }
-        }
-    });
+async fn run(
+    app: &App,
+    jobs: Vec<(Profile, Source)>,
+    opts: &RunOpts,
+    cancel: &Cancel,
+) -> Result<BatchResult> {
+    let cancel = cancel.clone();
     let session = app.db(|d| d.start_session())?;
     let sem = Arc::new(Semaphore::new(app.cfg.download.max_concurrent_downloads));
     let limit = Arc::new(AtomicUsize::new(app.cfg.download.max_concurrent_downloads));
@@ -147,7 +217,13 @@ async fn run(app: &App, jobs: Vec<(Profile, Source)>, opts: &RunOpts) -> Result<
                 add(&mut all, &r.counters);
             }
             Err(e) => {
-                println!("[FAIL] @{}: {e:#}", profile.username);
+                app.log(format!("[FAIL] @{}: {e:#}", profile.username));
+                app.emit(Event::ProfileFinished {
+                    username: profile.username.clone(),
+                    counters: Counters::default(),
+                    complete: false,
+                    error: Some(format!("{e:#}")),
+                });
                 tracing::error!(profile = %profile.username, "{e:#}");
                 result.failed = true;
             }
@@ -163,16 +239,18 @@ async fn run(app: &App, jobs: Vec<(Profile, Source)>, opts: &RunOpts) -> Result<
         "completed"
     };
     app.db(|d| d.finish_session(session, status, !result.incomplete, &all))?;
-    ctrlc.abort();
-    if total > 1 {
-        println!(
-            "\nBatch finished ({status}): {} profiles, {} newly verified, {} failed, {} added",
-            total,
-            all.verified,
-            all.failed,
-            HumanBytes(all.bytes_added as u64)
-        );
-    }
+    app.log(format!(
+        "[INFO] Batch finished ({status}): {total} profile(s), {} newly verified, {} failed, {} added",
+        all.verified,
+        all.failed,
+        human_bytes(all.bytes_added as u64)
+    ));
+    app.emit(Event::BatchFinished {
+        totals: all,
+        cancelled: result.cancelled,
+        failed: result.failed,
+        incomplete: result.incomplete,
+    });
     Ok(result)
 }
 
@@ -236,29 +314,34 @@ async fn process_profile(
         out_dir.display()
     ));
 
-    println!("\n[INFO] Profile: @{} ({idx}/{total})", profile.username);
-    println!("[INFO] Output: {}", out_dir.display());
-    println!("[INFO] Quality: Highest available | Content: Video only");
+    app.emit(Event::ProfileStarted {
+        username: profile.username.clone(),
+    });
+    app.log(format!(
+        "[INFO] Profile: @{} ({idx}/{total}) -> {}",
+        profile.username,
+        out_dir.display()
+    ));
 
     let mut c = Counters::default();
     let (candidates, complete) = match source {
         Source::Enumerate => {
-            println!("[INFO] Enumerating accessible profile posts...");
+            app.log("[INFO] Enumerating accessible profile posts...");
             let (cands, complete, err) = discover(app, profile, opts, cancel).await?;
             if let Some(e) = &err {
-                println!("[WARN] Enumeration stopped early: {e}");
+                app.log(format!("[WARN] Enumeration stopped early: {e}"));
                 plog.write(&format!("[WARN] Enumeration stopped early: {e}"));
             }
             if opts.limit.is_some() {
-                println!("[WARN] --limit used: discovery is intentionally incomplete.");
+                app.log("[WARN] A post limit was used: discovery is intentionally incomplete.");
             }
             (cands, complete)
         }
         Source::Retry(rows) => {
-            println!(
+            app.log(format!(
                 "[INFO] Retrying {} unfinished video(s) from history",
                 rows.len()
-            );
+            ));
             let cands = rows
                 .into_iter()
                 .map(|r| Candidate {
@@ -277,7 +360,7 @@ async fn process_profile(
     if let Some(acc) = candidates.iter().find_map(|c| c.account_id.clone()) {
         let name = candidates.iter().find_map(|c| c.display_name.clone());
         if let Some(note) = app.db(|d| d.bind_account(&row, &acc, name.as_deref()))? {
-            println!("[WARN] {note}");
+            app.log(format!("[WARN] {note}"));
         }
     }
 
@@ -343,30 +426,31 @@ async fn process_profile(
         queue.push(app.db(|d| d.video(row.id, &cand.id))?);
     }
     c.nonvideo += photos;
-    println!("[OK]   Found {} posts", c.discovered);
+    app.log(format!("[OK]   Found {} posts", c.discovered));
     if photos > 0 {
-        println!("[SKIP] {photos} photo posts");
+        app.log(format!("[SKIP] {photos} photo posts"));
     }
     if terminal > 0 {
-        println!("[SKIP] {terminal} unavailable/unknown-type posts (from earlier runs)");
+        app.log(format!(
+            "[SKIP] {terminal} unavailable/unknown-type posts (from earlier runs)"
+        ));
     }
     if c.already > 0 {
-        println!("[SKIP] {} previously downloaded videos", c.already);
+        app.log(format!("[SKIP] {} previously downloaded videos", c.already));
     }
     if !complete {
-        println!(
-            "[WARN] Discovery INCOMPLETE — older posts may be missing; rerun later to continue."
-        );
+        app.log("[WARN] Discovery INCOMPLETE — older posts may be missing; run again later to continue.");
     }
+    app.emit(Event::Queued {
+        username: profile.username.clone(),
+        discovered: c.discovered,
+        to_download: queue.len(),
+        already: c.already,
+        complete,
+    });
 
     if opts.dry_run {
-        println!("[DRY]  Would download {} video(s):", queue.len());
-        for v in queue.iter().take(20) {
-            println!("       {}", v.post_url);
-        }
-        if queue.len() > 20 {
-            println!("       ... and {} more", queue.len() - 20);
-        }
+        app.log(format!("[DRY]  Would download {} video(s)", queue.len()));
         app.db(|d| d.set_session_profile(session, row.id, "dry-run", complete))?;
         return Ok(ProfileResult {
             counters: c,
@@ -374,10 +458,7 @@ async fn process_profile(
         });
     }
 
-    let stats = download_queue(
-        app, session, &row, &out_dir, queue, cancel, pool, idx, total, &plog,
-    )
-    .await;
+    let stats = download_queue(app, session, &row, &out_dir, queue, cancel, pool, &plog).await;
     c.verified = stats.verified;
     c.failed = stats.failed;
     c.cancelled = stats.cancelled;
@@ -427,16 +508,29 @@ async fn process_profile(
     }
     line(format!(
         "Storage added:       {}",
-        HumanBytes(c.bytes_added as u64)
+        human_bytes(c.bytes_added as u64)
     ));
     line(format!("Output: {}", out_dir.display()));
-    println!("\n{sum}");
     plog.write(&sum);
-    if c.failed + c.cancelled > 0 {
-        println!(
-            "Failed/cancelled items can be retried from Download History (or --retry-failed)."
-        );
-    }
+    app.log(format!(
+        "[INFO] @{}: {} new, {} already, {} skipped, {} failed{}",
+        profile.username,
+        c.verified,
+        c.already,
+        c.nonvideo,
+        c.failed,
+        if complete {
+            ""
+        } else {
+            " (discovery incomplete)"
+        }
+    ));
+    app.emit(Event::ProfileFinished {
+        username: profile.username.clone(),
+        counters: c.clone(),
+        complete,
+        error: None,
+    });
     Ok(ProfileResult {
         counters: c,
         discovery_complete: complete,
@@ -449,8 +543,6 @@ async fn discover(
     opts: &RunOpts,
     cancel: &Cancel,
 ) -> Result<(Vec<Candidate>, bool, Option<String>)> {
-    let spinner = ProgressBar::new_spinner();
-    spinner.enable_steady_tick(Duration::from_millis(120));
     let mut seen = HashSet::new();
     let mut cands = vec![];
     let mut foreign = 0;
@@ -465,7 +557,10 @@ async fn discover(
                 // Pinned posts can appear twice; keep the first.
                 if seen.insert(c.id.clone()) {
                     cands.push(c);
-                    spinner.set_message(format!("{} posts found so far", cands.len()));
+                    app.emit(Event::Scanning {
+                        username: profile.username.clone(),
+                        found: cands.len(),
+                    });
                 }
             }
             FlatEntry::Foreign(_) => foreign += 1,
@@ -473,9 +568,10 @@ async fn discover(
         },
     )
     .await;
-    spinner.finish_and_clear();
     if foreign > 0 {
-        println!("[SKIP] {foreign} entries belonging to other accounts");
+        app.log(format!(
+            "[SKIP] {foreign} entries belonging to other accounts"
+        ));
     }
     match r {
         Ok(o) => Ok((cands, o.complete, o.error)),
@@ -487,7 +583,7 @@ async fn discover(
 fn check_writable(dir: &Path) -> Result<()> {
     let probe = dir.join(".write-test");
     std::fs::write(&probe, b"ok").with_context(|| {
-        format!("output folder {} is not writable (disk full or no permission?). Choose another output folder in Settings or with --output.", dir.display())
+        format!("output folder {} is not writable (disk full or no permission?). Choose another output folder in Settings.", dir.display())
     })?;
     let _ = std::fs::remove_file(probe);
     Ok(())
@@ -644,12 +740,7 @@ struct Shared {
     stage_dir: PathBuf,
     cancel: Cancel,
     pool: Pool,
-    mp: MultiProgress,
     plog: ProfileLog,
-    speeds: Mutex<HashMap<i64, f64>>,
-    active: AtomicUsize,
-    done: AtomicU64,
-    failed: AtomicU64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -661,25 +752,13 @@ async fn download_queue(
     queue: Vec<VideoRow>,
     cancel: &Cancel,
     pool: Pool,
-    idx: usize,
-    total: usize,
     plog: &ProfileLog,
 ) -> Stats {
     let mut stats = Stats::default();
     if queue.is_empty() {
-        println!("[OK]   Nothing new to download.");
+        app.log("[OK]   Nothing new to download.");
         return stats;
     }
-    let n = queue.len() as u64;
-    let mp = MultiProgress::new();
-    let overall = mp.add(ProgressBar::new(n));
-    overall.set_style(
-        ProgressStyle::with_template("Profile {prefix} | Completed {pos}/{len} new videos ({percent}%)\n[{bar:30}] {percent}% | ETA {eta}\n{msg}")
-            .expect("template")
-            .progress_chars("#>-"),
-    );
-    overall.set_prefix(format!("{idx}/{total}"));
-    overall.enable_steady_tick(Duration::from_millis(500));
     let shared = Arc::new(Shared {
         app: app.clone(),
         session,
@@ -688,12 +767,7 @@ async fn download_queue(
         stage_dir: app.paths.staging.join(&row.output_dir),
         cancel: cancel.clone(),
         pool,
-        mp: mp.clone(),
         plog: plog.clone(),
-        speeds: Mutex::new(HashMap::new()),
-        active: AtomicUsize::new(0),
-        done: AtomicU64::new(0),
-        failed: AtomicU64::new(0),
     });
     for v in &queue {
         let _ = app.db(|d| {
@@ -701,23 +775,6 @@ async fn download_queue(
             d.set_job(session, v.id, "queued", 0, None, None)
         });
     }
-    let ticker = {
-        let s = shared.clone();
-        let overall = overall.clone();
-        tokio::spawn(async move {
-            loop {
-                let speed: f64 = s.speeds.lock().map(|m| m.values().sum()).unwrap_or(0.0);
-                overall.set_position(s.done.load(Ordering::Relaxed));
-                overall.set_message(format!(
-                    "Active downloads: {} | Speed: {}/s | Failed: {}\nCtrl+C: Cancel safely",
-                    s.active.load(Ordering::Relaxed),
-                    HumanBytes(speed as u64),
-                    s.failed.load(Ordering::Relaxed)
-                ));
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        })
-    };
     let mut set = tokio::task::JoinSet::new();
     for v in queue {
         set.spawn(job(shared.clone(), v));
@@ -735,22 +792,8 @@ async fn download_queue(
             Outcome::Cancelled => stats.cancelled += 1,
         }
     }
-    ticker.abort();
-    overall.set_position(shared.done.load(Ordering::Relaxed));
-    overall.finish_and_clear();
     let _ = std::fs::remove_dir(&shared.stage_dir); // only if empty
     stats
-}
-
-fn job_bar(s: &Shared, id: &str) -> ProgressBar {
-    let bar = s.mp.add(ProgressBar::new(0));
-    bar.set_style(
-        ProgressStyle::with_template("  Job: {prefix} {bar:20} {percent:>3}% {msg}")
-            .expect("template")
-            .progress_chars("#>-"),
-    );
-    bar.set_prefix(id.to_string());
-    bar
 }
 
 async fn job(s: Arc<Shared>, v: VideoRow) -> Outcome {
@@ -761,16 +804,7 @@ async fn job(s: Arc<Shared>, v: VideoRow) -> Outcome {
     };
     let outcome = match permit {
         None => Outcome::Cancelled,
-        Some(_permit) => {
-            s.active.fetch_add(1, Ordering::Relaxed);
-            let bar = job_bar(&s, &v.post_id);
-            let o = run_attempts(&s, &v, &bar).await;
-            bar.finish_and_clear();
-            s.mp.remove(&bar);
-            s.speeds.lock().map(|mut m| m.remove(&v.id)).ok();
-            s.active.fetch_sub(1, Ordering::Relaxed);
-            o
-        }
+        Some(_permit) => run_attempts(&s, &v).await,
     };
     let (state, status) = match &outcome {
         Outcome::Verified(_) => ("completed", None),
@@ -797,14 +831,20 @@ async fn job(s: Arc<Shared>, v: VideoRow) -> Outcome {
         )?;
         Ok(())
     });
-    if matches!(outcome, Outcome::Failed) {
-        s.failed.fetch_add(1, Ordering::Relaxed);
-    }
-    s.done.fetch_add(1, Ordering::Relaxed);
+    s.app.emit(Event::JobDone {
+        username: s.profile.username.clone(),
+        post_id: v.post_id.clone(),
+        ok: matches!(outcome, Outcome::Verified(_)),
+        bytes: if let Outcome::Verified(b) = outcome {
+            b
+        } else {
+            0
+        },
+    });
     outcome
 }
 
-async fn run_attempts(s: &Shared, v: &VideoRow, bar: &ProgressBar) -> Outcome {
+async fn run_attempts(s: &Shared, v: &VideoRow) -> Outcome {
     let retries = s.app.cfg.download.job_retries;
     let mut attempt = 0u32;
     loop {
@@ -812,7 +852,7 @@ async fn run_attempts(s: &Shared, v: &VideoRow, bar: &ProgressBar) -> Outcome {
         if cancel.is_set() {
             return Outcome::Cancelled;
         }
-        bar.set_message("waiting for start slot");
+        s.state(&v.post_id, "waiting for start slot");
         tokio::select! {
             _ = s.pool.limiter.wait() => {}
             _ = cancel.wait() => return Outcome::Cancelled,
@@ -821,7 +861,7 @@ async fn run_attempts(s: &Shared, v: &VideoRow, bar: &ProgressBar) -> Outcome {
             d.set_video_status(v.id, "downloading", None, None)?;
             d.set_job(s.session, v.id, "downloading", attempt + 1, None, None)
         });
-        let err = match attempt_once(s, v, bar).await {
+        let err = match attempt_once(s, v).await {
             Ok(o) => return o,
             Err(e) => e,
         };
@@ -858,14 +898,17 @@ async fn run_attempts(s: &Shared, v: &VideoRow, bar: &ProgressBar) -> Outcome {
                 let wait = backoff(attempt);
                 if err.kind == ErrKind::RateLimited {
                     s.pool.limiter.penalize(wait).await;
-                    reduce_concurrency(&s.pool, &s.mp);
+                    reduce_concurrency(&s.pool, &s.app);
                 }
                 record(
                     "failed",
                     "retry_wait",
                     Some(crate::db::now() + wait.as_secs() as i64),
                 );
-                bar.set_message(format!("retry {attempt}/{retries} in {}s", wait.as_secs()));
+                s.state(
+                    &v.post_id,
+                    format!("retry {attempt}/{retries} in {}s", wait.as_secs()),
+                );
                 tokio::select! {
                     _ = tokio::time::sleep(wait) => {}
                     _ = cancel.wait() => return Outcome::Cancelled,
@@ -875,7 +918,7 @@ async fn run_attempts(s: &Shared, v: &VideoRow, bar: &ProgressBar) -> Outcome {
     }
 }
 
-fn reduce_concurrency(pool: &Pool, mp: &MultiProgress) {
+fn reduce_concurrency(pool: &Pool, app: &App) {
     let cur = pool.limit.load(Ordering::SeqCst);
     if cur > 1
         && pool
@@ -889,17 +932,17 @@ fn reduce_concurrency(pool: &Pool, mp: &MultiProgress) {
                 p.forget();
             }
         });
-        let _ = mp.println(format!(
+        app.log(format!(
             "[WARN] Rate limited: reducing concurrent downloads to {}",
             cur - 1
         ));
     }
 }
 
-async fn attempt_once(s: &Shared, v: &VideoRow, bar: &ProgressBar) -> Result<Outcome, JobError> {
+async fn attempt_once(s: &Shared, v: &VideoRow) -> Result<Outcome, JobError> {
     let cfg = &s.app.cfg.download;
     let staging = s.stage_dir.join(&v.post_id);
-    bar.set_message("extracting metadata");
+    s.state(&v.post_id, "extracting metadata");
     let ex = ytdlp::extract(&s.app.tools, cfg, &v.post_url, &staging, &s.cancel).await?;
     match &ex.kind {
         PostKind::Video => {}
@@ -918,30 +961,28 @@ async fn attempt_once(s: &Shared, v: &VideoRow, bar: &ProgressBar) -> Result<Out
             }
         }
     }
-    bar.set_message("downloading");
-    let vid = v.id;
+    s.state(&v.post_id, "downloading");
+    let mut last = Instant::now() - Duration::from_secs(1);
     let file = ytdlp::download(&s.app.tools, cfg, &ex.info_path, &staging, &s.cancel, |p| {
-        if let Some(t) = p.total {
-            bar.set_length(t);
-        }
-        bar.set_position(p.downloaded);
-        if let Some(sp) = p.speed {
-            bar.set_message(format!("{}/s", HumanBytes(sp as u64)));
-            if let Ok(mut m) = s.speeds.lock() {
-                m.insert(vid, sp);
-            }
+        // Throttle UI updates to ~5 per second per job.
+        if last.elapsed() >= Duration::from_millis(200) {
+            last = Instant::now();
+            s.app.emit(Event::JobProgress {
+                username: s.profile.username.clone(),
+                post_id: v.post_id.clone(),
+                downloaded: p.downloaded,
+                total: p.total,
+                speed: p.speed,
+            });
         }
     })
     .await?;
-    if let Ok(mut m) = s.speeds.lock() {
-        m.remove(&vid);
-    }
 
     let _ = s.app.db(|d| {
         d.set_video_status(v.id, "verifying", None, None)?;
         d.set_job(s.session, v.id, "verifying", 0, None, None)
     });
-    bar.set_message("verifying");
+    s.state(&v.post_id, "verifying");
     let info = if cfg.verify_files {
         match verify::verify(&s.app.tools.ffprobe, &file, ex.has_audio).await {
             Ok(i) => i,
@@ -986,7 +1027,7 @@ async fn attempt_once(s: &Shared, v: &VideoRow, bar: &ProgressBar) -> Result<Out
         info.width,
         info.height,
         info.codec,
-        HumanBytes(info.bytes as u64)
+        human_bytes(info.bytes as u64)
     ));
     Ok(Outcome::Verified(info.bytes))
 }
@@ -1012,10 +1053,18 @@ impl ProfileLog {
 }
 
 impl Shared {
-    /// Prints above the progress bars and records the line in the profile log.
+    /// Reports a job result line and records it in the profile log.
     fn note(&self, line: String) {
         self.plog.write(&line);
-        let _ = self.mp.println(line);
+        self.app.log(line);
+    }
+
+    fn state(&self, post_id: &str, state: impl Into<String>) {
+        self.app.emit(Event::JobState {
+            username: self.profile.username.clone(),
+            post_id: post_id.to_string(),
+            state: state.into(),
+        });
     }
 }
 
@@ -1069,28 +1118,6 @@ mod tests {
     fn backoff_is_bounded() {
         assert!(backoff(1) >= Duration::from_secs(10));
         assert!(backoff(30) <= Duration::from_secs(122));
-    }
-
-    #[test]
-    fn exit_codes() {
-        assert_eq!(BatchResult::default().exit_code(), 0);
-        assert_eq!(
-            BatchResult {
-                incomplete: true,
-                ..Default::default()
-            }
-            .exit_code(),
-            1
-        );
-        assert_eq!(
-            BatchResult {
-                failed: true,
-                cancelled: true,
-                ..Default::default()
-            }
-            .exit_code(),
-            130
-        );
     }
 
     #[test]

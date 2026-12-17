@@ -5,7 +5,7 @@
 **Download engine:** yt-dlp  
 **Media utilities:** FFmpeg and FFprobe  
 **Distribution:** Portable Windows executable and bundled runtime binaries  
-**Status:** Implemented (v0.1, Rust CLI with inquire menu). End-to-end tested on a public profile with `--limit`; see section 16 for what is still unverified.
+**Status:** Implemented (v0.1). At the user's request the terminal UI was replaced by an egui desktop GUI (sidebar: Home, Search, Downloads, History, Settings, About); there are no CLI flags. End-to-end tested on a public profile with `--limit`; see section 16 for what is still unverified.
 
 ## 1. Project objective
 
@@ -627,7 +627,7 @@ Exclude downloaded media, logs, staging files, local database files, secrets and
 
 ### Phase 4 — Rich terminal UI and release
 
-- [ ] Implement Ratatui/Crossterm interface, if desired after the CLI works. (Not built; the profile selector uses crossterm directly.)
+- [x] Replace the terminal UI with an egui desktop GUI (user decision; Ratatui not used).
 - [x] Add settings, history, logs and dependency update/rollback.
 - [x] Test Windows paths, process cleanup and portable execution. (Run from another folder with PATH tools disabled; real Ctrl+C left no orphan processes.)
 - [x] Package release executable and approved dependency binaries with licenses.

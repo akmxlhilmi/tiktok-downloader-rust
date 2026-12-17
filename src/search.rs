@@ -41,11 +41,11 @@ impl fmt::Display for SearchError {
         match self {
             Self::Disabled => write!(
                 f,
-                "search is disabled (set [search] provider = \"brave\" in config.toml and BRAVE_SEARCH_API_KEY)"
+                "search is turned off: choose a provider in Settings > Search"
             ),
             Self::MissingCredentials(v) => write!(
                 f,
-                "search provider credentials missing: set the {v} environment variable"
+                "no search API key: enter it in Settings > Search (or set the {v} environment variable)"
             ),
             Self::Timeout => write!(f, "search timed out"),
             Self::RateLimited(Some(s)) => {
@@ -69,7 +69,6 @@ pub type SearchFuture<'a> =
 
 /// Object-safe so the provider can be chosen at runtime from config.
 pub trait ProfileSearchProvider: Send + Sync {
-    fn name(&self) -> &str;
     fn search<'a>(&'a self, query: &'a str, cursor: Option<&'a str>) -> SearchFuture<'a>;
 }
 
@@ -78,9 +77,6 @@ pub struct DisabledProvider;
 
 #[cfg(test)]
 impl ProfileSearchProvider for DisabledProvider {
-    fn name(&self) -> &str {
-        "disabled"
-    }
     fn search<'a>(&'a self, _: &'a str, _: Option<&'a str>) -> SearchFuture<'a> {
         Box::pin(async { Err(SearchError::Disabled) })
     }
@@ -159,9 +155,6 @@ pub fn parse_brave_response(v: &serde_json::Value, offset: u32) -> Result<Search
 }
 
 impl ProfileSearchProvider for BraveProvider {
-    fn name(&self) -> &str {
-        "brave"
-    }
     fn search<'a>(&'a self, query: &'a str, cursor: Option<&'a str>) -> SearchFuture<'a> {
         Box::pin(async move {
             let offset: u32 = cursor.and_then(|c| c.parse().ok()).unwrap_or(0).min(9);
@@ -211,6 +204,32 @@ impl ProfileSearchProvider for BraveProvider {
     }
 }
 
+const KEYRING_SERVICE: &str = "tiktok-downloader";
+
+/// The search API key saved in Windows Credential Manager, if any.
+pub fn stored_api_key() -> Option<String> {
+    keyring::Entry::new(KEYRING_SERVICE, "brave-search-api-key")
+        .ok()?
+        .get_password()
+        .ok()
+        .filter(|k| !k.trim().is_empty())
+}
+
+/// Saves the key in Windows Credential Manager (never in config.toml); empty removes it.
+pub fn store_api_key(key: &str) -> Result<(), String> {
+    let entry =
+        keyring::Entry::new(KEYRING_SERVICE, "brave-search-api-key").map_err(|e| e.to_string())?;
+    let r = if key.trim().is_empty() {
+        entry.delete_credential()
+    } else {
+        entry.set_password(key.trim())
+    };
+    match r {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub fn provider_from_config(
     cfg: &SearchSection,
 ) -> Result<Box<dyn ProfileSearchProvider>, SearchError> {
@@ -219,6 +238,7 @@ pub fn provider_from_config(
             let key = std::env::var(BRAVE_KEY_ENV)
                 .ok()
                 .filter(|k| !k.trim().is_empty())
+                .or_else(stored_api_key)
                 .ok_or_else(|| SearchError::MissingCredentials(BRAVE_KEY_ENV.into()))?;
             Ok(Box::new(BraveProvider::new(
                 key,
@@ -313,9 +333,6 @@ mod tests {
     }
 
     impl ProfileSearchProvider for MockProvider {
-        fn name(&self) -> &str {
-            "mock"
-        }
         fn search<'a>(&'a self, _q: &'a str, cursor: Option<&'a str>) -> SearchFuture<'a> {
             Box::pin(async move {
                 let n = self.calls.fetch_add(1, Ordering::SeqCst);
