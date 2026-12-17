@@ -30,12 +30,30 @@ format_sort = "res,fps,br"
 merge_output_format = "mp4/mkv"
 filename_template = "%(upload_date|unknown-date)s_%(id)s.%(ext)s"
 
+# Free-only search: SearXNG -> Tavily free plan -> Apify Free plan.
+# Keys are stored in Windows Credential Manager (Settings > Search), never here.
 [search]
-provider = "disabled"
 page_size = 20
 timeout_seconds = 15
 max_retries = 3
 recent_search_limit = 25
+cache_hours = 24
+debounce_ms = 800
+
+[search.searxng]
+enabled = false
+url = ""
+
+[search.tavily]
+enabled = false
+monthly_credit_cap = 1000
+
+[search.apify]
+enabled = false
+actor = "clockworks/tiktok-user-search-scraper"
+max_profiles = 10
+max_run_usd = 0.1
+monthly_usd_cap = 5.0
 
 [logging]
 level = "info"

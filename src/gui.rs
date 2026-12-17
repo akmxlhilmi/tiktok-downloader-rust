@@ -5,7 +5,7 @@ use crate::config::{Config, Paths};
 use crate::db::{Counters, SessionRow};
 use crate::download::{self, App, Event, RunOpts, human_bytes};
 use crate::profile::{self, Profile, folder_name};
-use crate::search::{self, ProfileSummary, SearchError, SearchPage};
+use crate::search::{self, ProfileSummary};
 use crate::tools::{self, cancel_pair};
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Stroke, vec2};
 use std::collections::{BTreeMap, HashSet};
@@ -133,8 +133,14 @@ pub struct Gui {
     checked: Vec<bool>,
     cursor: Option<String>,
     seen: HashSet<String>,
-    searching: Option<Receiver<Result<SearchPage, SearchError>>>,
-    search_msg: Option<String>,
+    searching: Option<Receiver<search::ChainResult>>,
+    searched_query: String,
+    search_source: Option<String>,
+    search_notes: Vec<String>,
+    /// When the query was last edited, for the debounced auto-search.
+    last_edit: Option<Instant>,
+    /// Usernames whose avatar bytes are loaded under `bytes://avatar/<name>`.
+    avatars_ready: Arc<std::sync::Mutex<HashSet<String>>>,
     // History
     history: Vec<SessionRow>,
     history_filter: String,
@@ -144,7 +150,10 @@ pub struct Gui {
     edit: Config,
     settings_tab: SettingsTab,
     settings_msg: Option<(bool, String)>,
-    api_key: String,
+    tavily_key: String,
+    apify_key: String,
+    quota_rx: Option<Receiver<(&'static str, Result<String, String>)>>,
+    quota: BTreeMap<&'static str, Result<String, String>>,
     update_rx: Option<Receiver<Result<String, String>>>,
     update_msg: Option<(bool, String)>,
 }
@@ -156,6 +165,7 @@ impl Gui {
         rt: Arc<tokio::runtime::Runtime>,
     ) -> Self {
         apply_theme(&cc.egui_ctx);
+        egui_extras::install_image_loaders(&cc.egui_ctx);
         let logo = eframe::icon_data::from_png_bytes(ICON_PNG)
             .ok()
             .map(|icon| {
@@ -191,7 +201,11 @@ impl Gui {
             cursor: None,
             seen: HashSet::new(),
             searching: None,
-            search_msg: None,
+            searched_query: String::new(),
+            search_source: None,
+            search_notes: vec![],
+            last_edit: None,
+            avatars_ready: Default::default(),
             history: vec![],
             history_filter: String::new(),
             retryable: 0,
@@ -199,11 +213,29 @@ impl Gui {
             edit,
             settings_tab: SettingsTab::General,
             settings_msg: None,
-            api_key: String::new(),
+            tavily_key: String::new(),
+            apify_key: String::new(),
+            quota_rx: None,
+            quota: BTreeMap::new(),
             update_rx: None,
             update_msg: None,
         };
         gui.load_queue();
+        // Debug builds only: open on a given page for screenshots (TTD_PAGE=search|search-settings).
+        #[cfg(debug_assertions)]
+        if let Ok(p) = std::env::var("TTD_PAGE") {
+            match p.as_str() {
+                "search" => gui.page = Page::Search,
+                "search-settings" => {
+                    gui.page = Page::Settings;
+                    gui.settings_tab = SettingsTab::Search;
+                }
+                _ => {}
+            }
+            if let Ok(q) = std::env::var("TTD_QUERY") {
+                gui.query = q;
+            }
+        }
         gui
     }
 
@@ -487,33 +519,49 @@ impl Gui {
 
     // ---------- search ----------
 
-    fn run_search(&mut self, ctx: &egui::Context, more: bool) {
+    /// `explicit` = Search button / Enter (may use quota providers);
+    /// otherwise a debounced as-you-type search that only uses SearXNG and the cache.
+    fn run_search(&mut self, ctx: &egui::Context, more: bool, explicit: bool) {
         let Some(core) = &self.core else { return };
         let q = self.query.trim().to_string();
-        if q.is_empty() {
+        if q.is_empty() || self.searching.is_some() {
             return;
         }
+        self.last_edit = None;
+        self.searched_query = q.clone();
         if !more {
             self.results.clear();
             self.checked.clear();
             self.seen.clear();
             self.cursor = None;
-            let provider = core.cfg.search.provider.clone();
-            let keep = core.cfg.search.recent_search_limit;
-            let _ = core.db(|d| d.add_search(&q, &provider, keep));
+            self.search_source = None;
+            if explicit {
+                let keep = core.cfg.search.recent_search_limit;
+                let _ = core.db(|d| d.add_search(&q, "free-chain", keep));
+            }
         }
-        self.search_msg = None;
+        self.search_notes.clear();
         let cfg = core.cfg.search.clone();
+        let db = core.db.clone();
         let cursor = if more { self.cursor.clone() } else { None };
         let (tx, rx) = channel();
         let ctx = ctx.clone();
+        let ready = self.avatars_ready.clone();
         self.rt.spawn(async move {
-            let r = match search::provider_from_config(&cfg) {
-                Ok(p) => search::search_with_retry(p.as_ref(), &q, cursor.as_deref(), &cfg).await,
-                Err(e) => Err(e),
-            };
+            let (providers, mut notes) = search::providers_from_config(&cfg);
+            let mut r =
+                search::search_chain(&providers, &db, &cfg, &q, cursor.as_deref(), explicit).await;
+            notes.append(&mut r.notes);
+            r.notes = notes;
+            let avatars: Vec<(String, String)> = r
+                .page
+                .profiles
+                .iter()
+                .filter_map(|p| Some((p.username.clone(), p.avatar_url.clone()?)))
+                .collect();
             let _ = tx.send(r);
             ctx.request_repaint();
+            fetch_avatars(ctx, avatars, ready).await;
         });
         self.searching = Some(rx);
     }
@@ -522,19 +570,14 @@ impl Gui {
         let Some(rx) = &self.searching else { return };
         let Ok(r) = rx.try_recv() else { return };
         self.searching = None;
-        match r {
-            Ok(page) => {
-                let page = search::rank_and_dedupe(page, &self.query, &mut self.seen);
-                self.checked.extend(page.profiles.iter().map(|_| false));
-                self.results.extend(page.profiles);
-                self.cursor = page.next_cursor;
-                if self.results.is_empty() {
-                    self.search_msg =
-                        Some(format!("No profiles found for \"{}\".", self.query.trim()));
-                }
-            }
-            Err(e) => self.search_msg = Some(e.to_string()),
+        let page = search::rank_and_dedupe(r.page, &self.searched_query, &mut self.seen);
+        self.checked.extend(page.profiles.iter().map(|_| false));
+        self.results.extend(page.profiles);
+        self.cursor = page.next_cursor;
+        if r.source.is_some() {
+            self.search_source = r.source;
         }
+        self.search_notes = r.notes;
     }
 
     fn poll_update(&mut self) {
@@ -632,7 +675,60 @@ fn page_header(ui: &mut egui::Ui, icon: &str, title: &str, subtitle: &str) {
     ui.add_space(8.0);
 }
 
-/// Round avatar with the profile's initial (no profile pictures are fetched).
+/// Downloads avatar images (TikTok CDN only, validated in search.rs) and hands
+/// the bytes to egui. Failures just leave the initials placeholder.
+async fn fetch_avatars(
+    ctx: egui::Context,
+    list: Vec<(String, String)>,
+    ready: Arc<std::sync::Mutex<HashSet<String>>>,
+) {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    else {
+        return;
+    };
+    for (user, url) in list {
+        if ready.lock().is_ok_and(|r| r.contains(&user)) {
+            continue;
+        }
+        let Ok(resp) = client.get(&url).send().await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        if let Ok(bytes) = resp.bytes().await
+            && bytes.len() < 2_000_000
+        {
+            ctx.include_bytes(format!("bytes://avatar/{user}"), bytes.to_vec());
+            if let Ok(mut r) = ready.lock() {
+                r.insert(user);
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// Profile photo when one was loaded, otherwise the initials circle.
+fn profile_photo(
+    ui: &mut egui::Ui,
+    name: &str,
+    size: f32,
+    ready: &std::sync::Mutex<HashSet<String>>,
+) {
+    if ready.lock().is_ok_and(|r| r.contains(name)) {
+        ui.add(
+            egui::Image::new(format!("bytes://avatar/{name}"))
+                .fit_to_exact_size(vec2(size, size))
+                .corner_radius(CornerRadius::same((size / 2.0) as u8)),
+        );
+    } else {
+        avatar(ui, name, size);
+    }
+}
+
+/// Round avatar with the profile's initial.
 fn avatar(ui: &mut egui::Ui, name: &str, size: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
     let hue = name
@@ -983,44 +1079,104 @@ impl Gui {
         let Some(core) = self.core.clone() else {
             return;
         };
-        let provider = core.cfg.search.provider.clone();
-        if provider == "disabled" {
-            card().show(ui, |ui| {
-                ui.label(RichText::new("Search is turned off").strong().color(AMBER));
-                ui.label("yt-dlp can't search TikTok, so name search needs a search provider. Turn it on in Settings → Search (Brave Search API key required). Results come from a web index and can be incomplete.");
-                if ui.add(secondary("⚙  Open search settings")).clicked() {
-                    self.page = Page::Settings;
-                    self.settings_tab = SettingsTab::Search;
-                }
-            });
-            ui.add_space(10.0);
-            ui.label("You can still add an exact @username or profile URL on the Downloads page.");
-            if ui.add(primary("Go to Downloads")).clicked() {
-                self.page = Page::Downloads;
-            }
-            return;
-        }
+        let s = &core.cfg.search;
+        let any_provider = s.searxng.enabled || s.tavily.enabled || s.apify.enabled;
         let busy = self.searching.is_some();
         ui.horizontal(|ui| {
             let te = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("username or display name")
+                    .hint_text("username, display name, @username or profile URL")
                     .desired_width(ui.available_width() - 110.0)
                     .min_size(vec2(0.0, 32.0)),
             );
+            if te.changed() {
+                self.last_edit = Some(Instant::now());
+            }
             let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (ui.add_enabled(!busy, primary("Search")).clicked() || enter) && !busy {
-                self.run_search(ctx, false);
+            if (ui
+                .add_enabled(!busy && any_provider, primary("Search"))
+                .clicked()
+                || enter)
+                && !busy
+                && any_provider
+            {
+                self.run_search(ctx, false, true);
             }
         });
+
+        // Exact username / URL: works with no search provider at all.
+        let q = self.query.trim().to_string();
+        let exact = profile::parse_input(&q)
+            .ok()
+            .or_else(|| profile::from_username(&q).ok());
+        if let Some(p) = exact.clone() {
+            card().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    avatar(ui, &p.username, 30.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(format!("@{}", p.username))
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        ui.label(RichText::new("Exact username, no search needed").color(MUTED));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(self.running.is_none(), primary("⬇  Download"))
+                            .clicked()
+                        {
+                            self.add_profiles(vec![p.clone()]);
+                            for item in &mut self.queue {
+                                item.selected = item.profile == p;
+                            }
+                            self.start(ctx, false);
+                        }
+                        if ui.add(secondary("＋  Add to queue")).clicked() {
+                            self.add_profiles(vec![p.clone()]);
+                            self.page = Page::Downloads;
+                        }
+                    });
+                });
+            });
+        }
+
+        // Debounced as-you-type search: SearXNG + cache only, never quota providers.
+        let typed_is_link = profile::parse_input(&q).is_ok();
+        if let Some(t) = self.last_edit {
+            let wait = Duration::from_millis(s.debounce_ms);
+            if q.chars().count() < 3 || typed_is_link || !s.searxng.enabled {
+                self.last_edit = None;
+            } else if t.elapsed() >= wait {
+                if !busy && q != self.searched_query {
+                    self.run_search(ctx, false, false);
+                } else if !busy {
+                    self.last_edit = None;
+                }
+            } else {
+                ctx.request_repaint_after(wait - t.elapsed());
+            }
+        }
+
+        if !any_provider {
+            card().show(ui, |ui| {
+                ui.label(RichText::new("Name search isn't set up").strong().color(AMBER));
+                ui.label("yt-dlp can't search TikTok, so name search uses free providers only: SearXNG (free, self-hostable), Tavily's free plan or Apify's Free plan. No paid plan or card is ever used. Set one up in Settings → Search.");
+                ui.label("An exact @username or profile URL works right now without any of them.");
+                if ui.add(secondary("⚙  Search settings")).clicked() {
+                    self.page = Page::Settings;
+                    self.settings_tab = SettingsTab::Search;
+                }
+            });
+        }
         let recent = core.db(|d| d.recent_searches(8)).unwrap_or_default();
-        if !recent.is_empty() {
+        if !recent.is_empty() && any_provider {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Recent:").color(MUTED));
                 for r in recent {
                     if ui.small_button(&r).clicked() && !busy {
                         self.query = r;
-                        self.run_search(ctx, false);
+                        self.run_search(ctx, false, true);
                     }
                 }
             });
@@ -1028,22 +1184,38 @@ impl Gui {
         if busy {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Searching…");
+                ui.label("Searching free providers…");
             });
         }
-        if let Some(m) = &self.search_msg {
-            ui.label(RichText::new(m).color(AMBER));
+        for n in &self.search_notes {
+            ui.label(RichText::new(n).color(AMBER).size(12.5));
         }
         if self.results.is_empty() {
+            if !busy && !self.searched_query.is_empty() && self.search_source.is_none() {
+                ui.label(
+                    RichText::new(format!(
+                        "No TikTok profiles found for \"{}\".{}",
+                        self.searched_query,
+                        if exact.is_some() {
+                            " The exact username above still works."
+                        } else {
+                            ""
+                        }
+                    ))
+                    .color(MUTED),
+                );
+            }
             return;
         }
         ui.label(
             RichText::new(format!(
-                "Found {} users  (web index results; follower counts are not provided)",
-                self.results.len()
+                "Found {} users  ·  from {}  ·  stats show \"Unknown\" when the source doesn't provide them",
+                self.results.len(),
+                self.search_source.as_deref().unwrap_or("search")
             ))
             .color(MUTED),
         );
+        let ready = self.avatars_ready.clone();
         for i in 0..self.results.len() {
             let p = self.results[i].clone();
             let sel = self.checked[i];
@@ -1054,7 +1226,7 @@ impl Gui {
             let resp = frame
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        avatar(ui, &p.username, 38.0);
+                        profile_photo(ui, &p.username, 38.0, &ready);
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -1116,7 +1288,7 @@ impl Gui {
                 self.start(ctx, false);
             }
             if self.cursor.is_some() && ui.add_enabled(!busy, secondary("Load more")).clicked() {
-                self.run_search(ctx, true);
+                self.run_search(ctx, true, true);
             }
         });
     }
@@ -1646,56 +1818,62 @@ impl Gui {
         ui.horizontal_top(|ui| {
             card().show(ui, |ui| {
                 ui.set_width(150.0);
-                for (tab, label) in [
-                    (SettingsTab::General, "⚙  General"),
-                    (SettingsTab::Download, "⬇  Download"),
-                    (SettingsTab::Output, "📁  Output"),
-                    (SettingsTab::Search, "🔍  Search"),
-                    (SettingsTab::Updater, "↻  Updater"),
-                ] {
-                    let sel = self.settings_tab == tab;
-                    let b = egui::Button::new(RichText::new(label).color(Color32::WHITE))
-                        .fill(if sel { ACCENT } else { Color32::TRANSPARENT })
-                        .min_size(vec2(140.0, 30.0));
-                    if ui.add(b).clicked() {
-                        self.settings_tab = tab;
+                ui.vertical(|ui| {
+                    for (tab, label) in [
+                        (SettingsTab::General, "⚙  General"),
+                        (SettingsTab::Download, "⬇  Download"),
+                        (SettingsTab::Output, "📁  Output"),
+                        (SettingsTab::Search, "🔍  Search"),
+                        (SettingsTab::Updater, "↻  Updater"),
+                    ] {
+                        let sel = self.settings_tab == tab;
+                        let b = egui::Button::new(RichText::new(label).color(Color32::WHITE))
+                            .fill(if sel { ACCENT } else { Color32::TRANSPARENT })
+                            .min_size(vec2(140.0, 30.0));
+                        if ui.add(b).clicked() {
+                            self.settings_tab = tab;
+                        }
                     }
-                }
+                });
             });
             card().show(ui, |ui| {
-                ui.set_min_width(ui.available_width().min(620.0));
-                match self.settings_tab {
-                    SettingsTab::General => self.settings_general(ui),
-                    SettingsTab::Download => self.settings_download(ui),
-                    SettingsTab::Output => self.settings_output(ui),
-                    SettingsTab::Search => self.settings_search(ui),
-                    SettingsTab::Updater => self.settings_updater(ui, ctx),
-                }
-                if self.settings_tab != SettingsTab::Updater {
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        if ui.add(primary("💾  Save")).clicked() {
-                            self.save_settings(&core);
-                        }
-                        if ui.add(secondary("Revert")).clicked() {
-                            self.edit = (*core.cfg).clone();
-                            self.settings_msg = None;
-                        }
-                        if let Some((ok, m)) = &self.settings_msg {
-                            ui.label(RichText::new(m).color(if *ok { GREEN } else { ACCENT }));
-                        }
-                    });
-                }
+                ui.set_width((ui.available_width() - 30.0).max(420.0));
+                ui.vertical(|ui| {
+                    match self.settings_tab {
+                        SettingsTab::General => self.settings_general(ui),
+                        SettingsTab::Download => self.settings_download(ui),
+                        SettingsTab::Output => self.settings_output(ui),
+                        SettingsTab::Search => self.settings_search(ui, ctx),
+                        SettingsTab::Updater => self.settings_updater(ui, ctx),
+                    }
+                    if self.settings_tab != SettingsTab::Updater {
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.add(primary("💾  Save")).clicked() {
+                                self.save_settings(&core);
+                            }
+                            if ui.add(secondary("Revert")).clicked() {
+                                self.edit = (*core.cfg).clone();
+                                self.settings_msg = None;
+                            }
+                            if let Some((ok, m)) = &self.settings_msg {
+                                ui.label(RichText::new(m).color(if *ok { GREEN } else { ACCENT }));
+                            }
+                        });
+                    }
+                });
             });
         });
     }
 
     fn setting_row(ui: &mut egui::Ui, title: &str, help: &str, add: impl FnOnce(&mut egui::Ui)) {
         ui.horizontal(|ui| {
+            let text_w = (ui.available_width() - 190.0).max(200.0);
             ui.vertical(|ui| {
+                ui.set_max_width(text_w);
                 ui.label(RichText::new(title).strong().color(Color32::WHITE));
-                ui.label(RichText::new(help).color(MUTED).size(12.5));
+                ui.add(egui::Label::new(RichText::new(help).color(MUTED).size(12.5)).wrap());
             });
             ui.with_layout(Layout::right_to_left(Align::Center), add);
         });
@@ -1832,70 +2010,268 @@ impl Gui {
         }
     }
 
-    fn settings_search(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Search").size(17.0).strong());
-        ui.label(RichText::new("Name search uses the Brave Search API over public TikTok pages. Results can be incomplete or stale, and follower counts are not available. Exact @usernames and URLs never need this.").color(MUTED));
-        ui.add_space(6.0);
-        let s = &mut self.edit.search;
-        Self::setting_row(ui, "Search Provider", "Off, or Brave Search API", |ui| {
-            egui::ComboBox::from_id_salt("provider")
-                .selected_text(if s.provider == "brave" {
-                    "Brave Search API"
+    fn poll_quota(&mut self) {
+        let Some(rx) = &self.quota_rx else { return };
+        let mut done = false;
+        loop {
+            match rx.try_recv() {
+                Ok((id, r)) => {
+                    self.quota.insert(id, r);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if done {
+            self.quota_rx = None;
+        }
+    }
+
+    /// Asks each enabled provider (with the settings being edited) whether it can
+    /// run for free right now, and how much free allowance is left.
+    fn check_quotas(&mut self, ctx: &egui::Context) {
+        let cfg = self.edit.search.clone();
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        self.quota.clear();
+        self.rt.spawn(async move {
+            let (providers, notes) = search::providers_from_config(&cfg);
+            for n in notes {
+                let id = if n.starts_with("SearXNG") {
+                    "searxng"
+                } else if n.starts_with("Tavily") {
+                    "tavily"
                 } else {
-                    "Off"
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut s.provider, "disabled".to_string(), "Off");
-                    ui.selectable_value(&mut s.provider, "brave".to_string(), "Brave Search API");
-                });
+                    "apify"
+                };
+                let _ = tx.send((id, Err(n)));
+            }
+            for p in &providers {
+                let r = match p.check_free().await {
+                    Ok(Some(q)) => Ok(format!("Available. {q}")),
+                    Ok(None) if p.id() == "searxng" => {
+                        match search::search_with_retry(p.as_ref(), "tiktok", None).await {
+                            Ok(_) => Ok("Available. Free, no quota.".to_string()),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                    Ok(None) => Ok("Available.".to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                let _ = tx.send((p.id(), r));
+                ctx.request_repaint();
+            }
         });
-        Self::setting_row(ui, "Results per Page", "1-20", |ui| {
-            ui.add(egui::DragValue::new(&mut s.page_size).range(1..=20));
-        });
-        Self::setting_row(
-            ui,
-            "Timeout (seconds)",
-            "How long to wait for the provider",
-            |ui| {
-                ui.add(egui::DragValue::new(&mut s.timeout_seconds).range(1..=120));
-            },
-        );
-        ui.add_space(6.0);
-        let has_key =
-            std::env::var(search::BRAVE_KEY_ENV).is_ok() || search::stored_api_key().is_some();
-        ui.label(RichText::new("API key").strong());
-        ui.label(
-            RichText::new(if has_key {
-                "A key is saved."
-            } else {
-                "No key saved."
-            })
-            .color(if has_key { GREEN } else { MUTED }),
-        );
+        self.quota_rx = Some(rx);
+    }
+
+    fn provider_status(&self, ui: &mut egui::Ui, id: &'static str, enabled: bool) {
+        let core = self.core.as_ref();
+        let period = crate::db::usage_period();
+        let usage = core
+            .and_then(|a| a.db(|d| d.usage(id, &period)).ok())
+            .unwrap_or_default();
+        let used = match id {
+            "tavily" => format!("{:.0} credits counted this month", usage.units),
+            "apify" => format!(
+                "${:.2} counted this month (worst case per run)",
+                usage.units
+            ),
+            _ => format!("{} searches this month", usage.requests),
+        };
+        ui.label(RichText::new(used).color(MUTED).size(12.5));
+        if usage.exhausted {
+            ui.label(
+                RichText::new("Marked as used up for this month, so it's skipped.")
+                    .color(AMBER)
+                    .size(12.5),
+            );
+        }
+        match (enabled, self.quota.get(id)) {
+            (false, _) => {}
+            (true, Some(Ok(m))) => {
+                ui.label(RichText::new(format!("●  {m}")).color(GREEN).size(12.5));
+            }
+            (true, Some(Err(m))) => {
+                ui.label(
+                    RichText::new(format!("●  Unavailable: {m}"))
+                        .color(ACCENT)
+                        .size(12.5),
+                );
+            }
+            (true, None) => {}
+        }
+    }
+
+    fn secret_row(
+        ui: &mut egui::Ui,
+        which: (&'static str, &'static str),
+        input: &mut String,
+        hint: &str,
+        msg: &mut Option<(bool, String)>,
+    ) {
+        let saved = search::secret(which).is_some();
         ui.horizontal(|ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut self.api_key)
+                egui::TextEdit::singleline(input)
                     .password(true)
-                    .hint_text("paste Brave Search API key")
-                    .desired_width(320.0),
+                    .hint_text(hint)
+                    .desired_width(300.0),
             );
             if ui
                 .add(secondary("Save key"))
                 .on_hover_text("Stored in Windows Credential Manager, never in config.toml")
                 .clicked()
             {
-                self.settings_msg = Some(match search::store_api_key(&self.api_key) {
-                    Ok(()) => (
-                        true,
-                        if self.api_key.trim().is_empty() {
-                            "Key removed.".into()
-                        } else {
-                            "Key saved to Windows Credential Manager.".into()
-                        },
-                    ),
+                *msg = Some(match search::store_secret(which, input) {
+                    Ok(()) if input.trim().is_empty() => (true, "Key removed.".into()),
+                    Ok(()) => (true, "Key saved to Windows Credential Manager.".into()),
                     Err(e) => (false, format!("Could not save key: {e}")),
                 });
-                self.api_key.clear();
+                input.clear();
+            }
+            ui.label(
+                RichText::new(if saved { "key saved" } else { "no key" })
+                    .color(if saved { GREEN } else { MUTED })
+                    .size(12.5),
+            );
+        });
+    }
+
+    fn settings_search(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.poll_quota();
+        ui.label(RichText::new("Search").size(17.0).strong());
+        ui.label(RichText::new("Name search tries the enabled free providers in order: SearXNG, then Tavily, then Apify. Exact @usernames and profile URLs never need a provider.").color(MUTED));
+        ui.add_space(6.0);
+        Self::setting_row(
+            ui,
+            "Free-only mode",
+            "Always on. Paid plans, pay-as-you-go and overages are never used; a provider is skipped when its free plan can't be confirmed.",
+            |ui| {
+                let mut on = search::FREE_ONLY;
+                ui.add_enabled_ui(false, |ui| toggle(ui, &mut on))
+                    .response
+                    .on_disabled_hover_text("Free-only mode can't be turned off");
+            },
+        );
+        {
+            let s = &mut self.edit.search;
+            Self::setting_row(ui, "Results per Page", "1-20", |ui| {
+                ui.add(egui::DragValue::new(&mut s.page_size).range(1..=20));
+            });
+            Self::setting_row(
+                ui,
+                "Cache (hours)",
+                "Repeat searches are answered locally",
+                |ui| {
+                    ui.add(egui::DragValue::new(&mut s.cache_hours).range(1..=168));
+                },
+            );
+            Self::setting_row(
+                ui,
+                "Search While Typing (ms)",
+                "Pause before an automatic search; uses SearXNG only, never quota providers",
+                |ui| {
+                    ui.add(egui::DragValue::new(&mut s.debounce_ms).range(300..=5000));
+                },
+            );
+            Self::setting_row(
+                ui,
+                "Timeout (seconds)",
+                "SearXNG and Tavily requests",
+                |ui| {
+                    ui.add(egui::DragValue::new(&mut s.timeout_seconds).range(1..=120));
+                },
+            );
+        }
+
+        // SearXNG
+        ui.add_space(4.0);
+        let on = self.edit.search.searxng.enabled;
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            Self::setting_row(ui, "1. SearXNG", "Free and unlimited. Use your own instance (e.g. Docker on http://localhost:8080) with `json` added to search.formats.", |ui| {
+                toggle(ui, &mut self.edit.search.searxng.enabled);
+            });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.edit.search.searxng.url)
+                    .hint_text("http://localhost:8080")
+                    .desired_width(f32::INFINITY),
+            );
+            self.provider_status(ui, "searxng", on);
+        });
+
+        // Tavily
+        let on = self.edit.search.tavily.enabled;
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            Self::setting_row(ui, "2. Tavily (free plan)", "1,000 free credits a month, no card. Used only on the free Researcher plan with pay-as-you-go off. 1 credit per search.", |ui| {
+                toggle(ui, &mut self.edit.search.tavily.enabled);
+            });
+            Self::secret_row(ui, search::TAVILY_SECRET, &mut self.tavily_key, "tvly-… API key", &mut self.settings_msg);
+            Self::setting_row(ui, "Monthly credit cap", "Stops before the free allowance runs out", |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut self.edit.search.tavily.monthly_credit_cap)
+                        .range(0..=crate::config::TAVILY_FREE_CREDITS),
+                );
+            });
+            self.provider_status(ui, "tavily", on);
+        });
+
+        // Apify
+        let on = self.edit.search.apify.enabled;
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            Self::setting_row(ui, "3. Apify (Free plan)", "$5 free usage a month, no card; the Free plan pauses instead of billing. Gives follower counts and avatars. Each run is capped.", |ui| {
+                toggle(ui, &mut self.edit.search.apify.enabled);
+            });
+            Self::secret_row(ui, search::APIFY_SECRET, &mut self.apify_key, "apify_api_… token", &mut self.settings_msg);
+            let a = &mut self.edit.search.apify;
+            Self::setting_row(ui, "Actor", "TikTok user-search Actor (owner/name)", |ui| {
+                ui.add(egui::TextEdit::singleline(&mut a.actor).desired_width(280.0));
+            });
+            Self::setting_row(ui, "Profiles per search", "1-50", |ui| {
+                ui.add(egui::DragValue::new(&mut a.max_profiles).range(1..=50));
+            });
+            Self::setting_row(ui, "Max cost per run (USD)", "Hard cap sent with every run (maxTotalChargeUsd)", |ui| {
+                ui.add(egui::DragValue::new(&mut a.max_run_usd).range(0.01..=1.0).speed(0.01).fixed_decimals(2));
+            });
+            Self::setting_row(ui, "Monthly cap (USD)", "Local cap, at most the free $5", |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut a.monthly_usd_cap)
+                        .range(0.0..=crate::config::APIFY_FREE_USD)
+                        .speed(0.05)
+                        .fixed_decimals(2),
+                );
+            });
+            self.provider_status(ui, "apify", on);
+        });
+
+        ui.horizontal(|ui| {
+            let busy = self.quota_rx.is_some();
+            if ui
+                .add_enabled(!busy, secondary("↻  Check free quota"))
+                .on_hover_text("Asks each enabled provider for its plan and remaining free allowance (no search credits are used)")
+                .clicked()
+            {
+                self.check_quotas(ctx);
+            }
+            if busy {
+                ui.spinner();
+            }
+            let period = crate::db::usage_period();
+            if let Some(core) = &self.core
+                && ui
+                    .add(secondary("Re-enable used-up providers"))
+                    .on_hover_text("Use after a provider's free allowance renews")
+                    .clicked()
+            {
+                for id in ["tavily", "apify"] {
+                    let _ = core.db(|d| d.clear_exhausted(id, &period));
+                }
             }
         });
     }

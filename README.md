@@ -14,8 +14,8 @@ Double-click `tiktok-downloader.exe`.
   files stay in `staging\` and resume next time. The queue is saved in `data\queue.json`.
 - **Search**: find accounts by name (needs a search provider, below), tick them, add to the queue.
 - **History**: past sessions; **Resume / retry** re-runs failed, cancelled and interrupted videos.
-- **Settings**: concurrency, videos-only, skip existing, retries, output folder, search provider and
-  API key, yt-dlp update (with automatic rollback).
+- **Settings**: concurrency, videos-only, skip existing, retries, output folder, free search
+  providers (with usage and remaining free quota), and yt-dlp update (with automatic rollback).
 ## What it does
 
 1. Lists the profile with yt-dlp (all pages) and stores every post in `data\downloader.db`.
@@ -30,10 +30,27 @@ Double-click `tiktok-downloader.exe`.
 
 ## Search
 
-yt-dlp can't search, so search is **off** by default. To use the Brave Search web API, pick it in
-Settings → Search and save your key there. The key goes to Windows Credential Manager, never
-`config.toml` (the `BRAVE_SEARCH_API_KEY` environment variable also works). The results come from a web index: they may be
-incomplete, and follower counts show as `Unknown`. An exact `@username` or URL always works.
+yt-dlp can't search TikTok, so name search uses **free providers only** (Free-only mode is
+permanently on). Turn them on in Settings → Search. They're tried in this order:
+
+1. **SearXNG**: free and unlimited. Point it at your own instance (for example
+   `docker run -p 8080:8080 searxng/searxng` with `json` added under `search.formats` in its
+   `settings.yml`). Results come from web indexes, so follower counts show as `Unknown`.
+2. **Tavily** (free plan, 1,000 credits a month, no card): before every search the app reads
+   Tavily's `/usage` and skips it unless the account is on the free Researcher plan with
+   pay-as-you-go off and credits left. Codes 432/433 stop it for the month.
+3. **Apify** (Free plan, $5 a month, no card; the plan pauses instead of billing): skipped unless
+   `/users/me` shows the FREE tier with no billing. Each run is capped with `maxTotalChargeUsd`. It uses
+   the `clockworks/tiktok-user-search-scraper` Actor, which provides follower/video counts and avatars.
+
+Other safeguards:
+- Local monthly counters cap each provider at or below its free allowance.
+- Searches are cached for 24 hours in `data\downloader.db`.
+- Search-while-typing (debounced) only uses SearXNG and the cache. Tavily and Apify run only when
+  you press Search.
+- Keys are stored in Windows Credential Manager (or the `TAVILY_API_KEY` / `APIFY_TOKEN` environment
+  variables), never in `config.toml`.
+- An exact `@username` or profile URL always works, even with every provider off.
 
 ## Build and package
 
