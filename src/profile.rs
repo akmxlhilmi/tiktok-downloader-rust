@@ -30,7 +30,7 @@ impl fmt::Display for InputError {
             Self::UnsupportedHost(h) => write!(f, "unsupported domain '{h}' (only tiktok.com)"),
             Self::ShortLink => write!(
                 f,
-                "short links (vm./vt.tiktok.com) are not supported; open it in a browser and paste the full profile URL"
+                "share links (vm./vt.tiktok.com) are opened when you add them"
             ),
             Self::NotProfilePath => write!(
                 f,
@@ -110,6 +110,59 @@ pub fn parse_input(input: &str) -> Result<Profile, InputError> {
     }
 }
 
+/// True for TikTok app share links (vm./vt.tiktok.com).
+pub fn is_short_link(input: &str) -> bool {
+    tiktok_url(input.trim()) == Err(InputError::ShortLink)
+}
+
+/// Where a share link led: a profile is accepted; a video link names its creator.
+pub fn profile_from_resolved(final_url: &str) -> Result<Profile, String> {
+    match parse_input(final_url) {
+        Ok(p) => Ok(p),
+        Err(_) => match profile_of_any_url(final_url) {
+            Some(p) => Err(format!(
+                "that share link is a video by @{0}, not a profile; enter @{0} to download their videos",
+                p.username
+            )),
+            None => Err("that share link doesn't lead to a TikTok profile".into()),
+        },
+    }
+}
+
+/// Follows a vm./vt.tiktok.com share link (bounded, tiktok.com hosts only).
+pub async fn resolve_short_link(input: &str) -> Result<Profile, String> {
+    let policy = reqwest::redirect::Policy::custom(|a| {
+        let host = a.url().host_str().unwrap_or("").to_ascii_lowercase();
+        if a.previous().len() >= 5 {
+            a.error("too many redirects")
+        } else if host == "tiktok.com" || host.ends_with(".tiktok.com") {
+            a.follow()
+        } else {
+            a.stop()
+        }
+    });
+    let client = reqwest::Client::builder()
+        .redirect(policy)
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let s = input.trim();
+    if !is_short_link(s) {
+        return Err("not a TikTok share link".into());
+    }
+    let url = if s.contains("://") {
+        s.to_string()
+    } else {
+        format!("https://{s}")
+    };
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("couldn't open the share link: {}", e.without_url()))?;
+    profile_from_resolved(resp.url().as_str())
+}
+
 /// The profile a TikTok URL belongs to, whether it is a profile or a post URL.
 /// Used to validate search results.
 pub fn profile_of_any_url(input: &str) -> Option<Profile> {
@@ -156,6 +209,24 @@ pub fn folder_name(username: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_links_are_recognized_and_resolved_safely() {
+        assert!(is_short_link("https://vt.tiktok.com/ZSabc123/"));
+        assert!(is_short_link("vm.tiktok.com/ZSabc123"));
+        assert!(!is_short_link("https://www.tiktok.com/@alex"));
+        assert!(!is_short_link("https://vt.example.com/x"));
+        assert_eq!(
+            profile_from_resolved("https://www.tiktok.com/@alex?_t=8abc&_r=1")
+                .unwrap()
+                .username,
+            "alex"
+        );
+        let e = profile_from_resolved("https://www.tiktok.com/@alex/video/7581234567890123456")
+            .unwrap_err();
+        assert!(e.contains("@alex"), "{e}");
+        assert!(profile_from_resolved("https://www.tiktok.com/login").is_err());
+    }
 
     #[test]
     fn profile_url_with_query() {

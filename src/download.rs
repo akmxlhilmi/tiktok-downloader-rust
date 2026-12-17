@@ -1,4 +1,4 @@
-//! Batch orchestration: enumeration, reconciliation, the global worker pool,
+﻿//! Batch orchestration: enumeration, reconciliation, the global worker pool,
 //! verification, safe commits and summaries.
 
 use crate::config::{Config, Paths};
@@ -329,8 +329,12 @@ async fn process_profile(
             app.log("[INFO] Enumerating accessible profile posts...");
             let (cands, complete, err) = discover(app, profile, opts, cancel).await?;
             if let Some(e) = &err {
-                app.log(format!("[WARN] Enumeration stopped early: {e}"));
-                plog.write(&format!("[WARN] Enumeration stopped early: {e}"));
+                let msg = match restricted_hint(e) {
+                    Some(h) => format!("[WARN] {h}"),
+                    None => format!("[WARN] Enumeration stopped early: {e}"),
+                };
+                app.log(msg.clone());
+                plog.write(&msg);
             }
             if opts.limit.is_some() {
                 app.log("[WARN] A post limit was used: discovery is intentionally incomplete.");
@@ -439,7 +443,7 @@ async fn process_profile(
         app.log(format!("[SKIP] {} previously downloaded videos", c.already));
     }
     if !complete {
-        app.log("[WARN] Discovery INCOMPLETE — older posts may be missing; run again later to continue.");
+        app.log("[WARN] Discovery INCOMPLETE â€” older posts may be missing; run again later to continue.");
     }
     app.emit(Event::Queued {
         username: profile.username.clone(),
@@ -1090,6 +1094,13 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::copy(from, &tmp)?;
     std::fs::rename(&tmp, to)?;
     std::fs::remove_file(from)
+}
+
+/// yt-dlp's message when TikTok withholds a profile's video list, in plain words.
+fn restricted_hint(err: &str) -> Option<&'static str> {
+    (err.contains("secondary user ID") || err.contains("private")).then_some(
+        "TikTok doesn't share this account's video list: it is private, or blocks embedding/downloads. Restricted accounts can't be downloaded.",
+    )
 }
 
 #[cfg(test)]
