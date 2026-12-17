@@ -1,0 +1,184 @@
+use crate::config::{Config, resolve};
+use anyhow::{Context, Result, bail};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+#[derive(Clone, Debug)]
+pub struct Tools {
+    pub yt_dlp: PathBuf,
+    pub ffmpeg: PathBuf,
+    pub ffprobe: PathBuf,
+}
+
+/// Finds an executable: the configured (exe-relative) path first, then PATH if allowed.
+fn locate(root: &Path, configured: &str, name: &str, allow_path: bool) -> Option<PathBuf> {
+    let p = resolve(root, configured);
+    if p.is_file() {
+        return Some(p);
+    }
+    if !allow_path {
+        return None;
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(name))
+        .find(|c| c.is_file())
+}
+
+impl Tools {
+    pub fn locate(root: &Path, cfg: &Config) -> Result<Self> {
+        let t = &cfg.tools;
+        let fb = t.allow_path_fallback;
+        let mut missing = vec![];
+        let mut find = |conf: &str, name: &str| {
+            let r = locate(root, conf, name, fb);
+            if r.is_none() {
+                missing.push(format!(
+                    "{name} (looked for {})",
+                    resolve(root, conf).display()
+                ));
+            }
+            r.unwrap_or_default()
+        };
+        let tools = Tools {
+            yt_dlp: find(&t.yt_dlp, "yt-dlp.exe"),
+            ffmpeg: find(&t.ffmpeg, "ffmpeg.exe"),
+            ffprobe: find(&t.ffprobe, "ffprobe.exe"),
+        };
+        if !missing.is_empty() {
+            bail!(
+                "missing required tool(s): {}.\nPlace them in the bin\\ folder next to the program{}.",
+                missing.join(", "),
+                if fb { " or install them on PATH" } else { "" }
+            );
+        }
+        Ok(tools)
+    }
+
+    pub fn ffmpeg_dir(&self) -> PathBuf {
+        self.ffmpeg
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default()
+    }
+
+    pub async fn versions(&self) -> Result<(String, String, String)> {
+        Ok((
+            first_line(&self.yt_dlp, &["--version"]).await?,
+            first_line(&self.ffmpeg, &["-version"]).await?,
+            first_line(&self.ffprobe, &["-version"]).await?,
+        ))
+    }
+}
+
+async fn first_line(exe: &Path, args: &[&str]) -> Result<String> {
+    let out = command(exe)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .with_context(|| format!("running {}", exe.display()))?;
+    if !out.status.success() {
+        bail!("{} exited with {}", exe.display(), out.status);
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string())
+}
+
+/// Cooperative cancellation flag set by the Ctrl+C handler.
+#[derive(Clone)]
+pub struct Cancel(tokio::sync::watch::Receiver<bool>);
+
+pub fn cancel_pair() -> (tokio::sync::watch::Sender<bool>, Cancel) {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    (tx, Cancel(rx))
+}
+
+impl Cancel {
+    pub fn is_set(&self) -> bool {
+        *self.0.borrow()
+    }
+    pub async fn wait(&mut self) {
+        if self.0.wait_for(|v| *v).await.is_err() {
+            std::future::pending::<()>().await; // sender gone: never cancelled
+        }
+    }
+}
+
+/// A child command in its own process group, so console Ctrl+C reaches only us;
+/// we then stop children deliberately with `kill_tree`.
+pub fn command(exe: &Path) -> tokio::process::Command {
+    let mut c = tokio::process::Command::new(exe);
+    #[cfg(windows)]
+    {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    c.kill_on_drop(true);
+    c
+}
+
+/// Kills a process and its children (yt-dlp spawns ffmpeg).
+/// shortcut: uses taskkill /T instead of a Job Object; upgrade if orphans are ever observed.
+pub async fn kill_tree(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        #[cfg(windows)]
+        {
+            let _ = tokio::process::Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+        #[cfg(not(windows))]
+        let _ = pid;
+    }
+    let _ = child.kill().await;
+}
+
+/// Updates yt-dlp through its official self-update channel (which verifies release
+/// checksums), keeping a backup and rolling back if the new binary does not run.
+pub async fn update_yt_dlp(tools: &Tools) -> Result<String> {
+    let exe = &tools.yt_dlp;
+    let before = first_line(exe, &["--version"])
+        .await
+        .unwrap_or_else(|_| "unknown".into());
+    let backup = exe.with_extension("exe.bak");
+    std::fs::copy(exe, &backup)
+        .with_context(|| format!("backing up {} (folder not writable?)", exe.display()))?;
+    let out = command(exe)
+        .args(["--ignore-config", "-U"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .context("running yt-dlp -U")?;
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    match first_line(exe, &["--version"]).await {
+        Ok(after) if out.status.success() => {
+            let _ = std::fs::remove_file(&backup);
+            Ok(if after == before {
+                format!("yt-dlp is up to date ({after}).")
+            } else {
+                format!("yt-dlp updated: {before} -> {after}")
+            })
+        }
+        _ => {
+            std::fs::copy(&backup, exe).context("restoring yt-dlp backup")?;
+            let _ = std::fs::remove_file(&backup);
+            bail!(
+                "update failed; previous version {before} restored.\n{}",
+                log.trim()
+            )
+        }
+    }
+}

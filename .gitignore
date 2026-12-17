@@ -1,0 +1,9 @@
+/target
+/dist
+/output
+/archive
+/data
+/logs
+/staging
+/bin/*.exe
+*.db

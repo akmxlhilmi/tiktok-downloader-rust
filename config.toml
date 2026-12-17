@@ -1,0 +1,41 @@
+[app]
+output_dir = "output"
+archive_dir = "archive"
+data_dir = "data"
+logs_dir = "logs"
+staging_dir = "staging"
+
+[tools]
+yt_dlp = "bin/yt-dlp.exe"
+ffmpeg = "bin/ffmpeg.exe"
+ffprobe = "bin/ffprobe.exe"
+allow_path_fallback = true
+
+[download]
+max_concurrent_downloads = 3
+retries = 5
+fragment_retries = 5
+extractor_retries = 3
+job_retries = 3
+min_start_interval_ms = 1000
+max_start_interval_ms = 3000
+resume = true
+skip_existing = true
+verify_files = true
+video_only = true
+skip_unknown_post_types = true
+quality = "best_available"
+format_selector = "bv*+ba/b/bv"
+format_sort = "res,fps,br"
+merge_output_format = "mp4/mkv"
+filename_template = "%(upload_date|unknown-date)s_%(id)s.%(ext)s"
+
+[search]
+provider = "disabled"
+page_size = 20
+timeout_seconds = 15
+max_retries = 3
+recent_search_limit = 25
+
+[logging]
+level = "info"
