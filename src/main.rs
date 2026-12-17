@@ -86,6 +86,10 @@ async fn real_main(cli: Cli) -> Result<i32> {
     let tools = tools::Tools::locate(&root, &cfg)?;
     let (y, f, p) = tools.versions().await.context("checking tool versions")?;
     tracing::info!(yt_dlp = %y, ffmpeg = %f, ffprobe = %p, "tools");
+    for w in tools::check_versions(&y, &f, &p, db::now().div_euclid(86_400))? {
+        println!("[WARN] {w}");
+        tracing::warn!("{w}");
+    }
 
     let db = db::Db::open(&paths.data.join("downloader.db"))?;
     let interrupted = db.reset_interrupted()?;

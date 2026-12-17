@@ -425,16 +425,23 @@ fn settings(app: &mut App) -> Result<()> {
             format!("Job retries .............. {}", d.job_retries),
             format!("Verify files (ffprobe) ... {}", d.verify_files),
             format!("Search provider .......... {}", cfg.search.provider),
+            format!("Search results per page .. {}", cfg.search.page_size),
+            format!("Search timeout (s) ....... {}", cfg.search.timeout_seconds),
+            format!("Search retries ........... {}", cfg.search.max_retries),
+            format!(
+                "Job start spacing (ms) ... {}-{}",
+                d.min_start_interval_ms, d.max_start_interval_ms
+            ),
             "Save and return".to_string(),
             "Discard changes".to_string(),
         ];
         let Ok(choice) = Select::new("Settings:", opts.clone())
-            .with_page_size(8)
+            .with_page_size(12)
             .prompt()
         else {
             return Ok(());
         };
-        match opts.iter().position(|o| *o == choice).unwrap_or(7) {
+        match opts.iter().position(|o| *o == choice).unwrap_or(11) {
             0 => {
                 if let Ok(v) =
                     Text::new("Output folder (absolute, or relative to the program folder):")
@@ -482,6 +489,42 @@ fn settings(app: &mut App) -> Result<()> {
                 }
             }
             6 => {
+                if let Ok(v) = CustomType::<u32>::new("Search results per page (1-20):")
+                    .with_default(cfg.search.page_size)
+                    .prompt()
+                {
+                    cfg.search.page_size = v;
+                }
+            }
+            7 => {
+                if let Ok(v) = CustomType::<u64>::new("Search timeout in seconds:")
+                    .with_default(cfg.search.timeout_seconds)
+                    .prompt()
+                {
+                    cfg.search.timeout_seconds = v;
+                }
+            }
+            8 => {
+                if let Ok(v) = CustomType::<u32>::new("Search retries (0-10):")
+                    .with_default(cfg.search.max_retries)
+                    .prompt()
+                {
+                    cfg.search.max_retries = v;
+                }
+            }
+            9 => {
+                let min = CustomType::<u64>::new("Minimum gap between job starts (ms):")
+                    .with_default(cfg.download.min_start_interval_ms)
+                    .prompt();
+                let max = CustomType::<u64>::new("Maximum gap between job starts (ms):")
+                    .with_default(cfg.download.max_start_interval_ms)
+                    .prompt();
+                if let (Ok(a), Ok(b)) = (min, max) {
+                    cfg.download.min_start_interval_ms = a;
+                    cfg.download.max_start_interval_ms = b;
+                }
+            }
+            10 => {
                 if let Err(e) = cfg.validate() {
                     println!("[FAIL] {e}");
                     continue;

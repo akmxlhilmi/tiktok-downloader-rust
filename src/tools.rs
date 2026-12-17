@@ -71,6 +71,36 @@ impl Tools {
     }
 }
 
+/// yt-dlp releases older than this trigger an update warning: TikTok extraction breaks often.
+pub const YTDLP_MAX_AGE_DAYS: i64 = 90;
+
+/// Days since a yt-dlp release, from versions like "2026.12.12" or nightly "2026.12.12.231105".
+pub fn yt_dlp_age_days(version: &str, today: i64) -> Option<i64> {
+    let mut p = version.trim().split('.').map(|x| x.parse::<i64>().ok());
+    let (y, m, d) = (p.next()??, p.next()??, p.next()??);
+    if !(2020..=2100).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(today - crate::db::days_from_civil(y, m, d))
+}
+
+/// Problems with the located tools: Err for unusable binaries, Ok(warnings) otherwise.
+pub fn check_versions(yt: &str, ffmpeg: &str, ffprobe: &str, today: i64) -> Result<Vec<String>> {
+    if !ffmpeg.starts_with("ffmpeg version") {
+        bail!("bin\\ffmpeg.exe does not look like FFmpeg (reported '{ffmpeg}')");
+    }
+    if !ffprobe.starts_with("ffprobe version") {
+        bail!("bin\\ffprobe.exe does not look like FFprobe (reported '{ffprobe}')");
+    }
+    Ok(match yt_dlp_age_days(yt, today) {
+        None => vec![format!("unrecognized yt-dlp version '{yt}'")],
+        Some(age) if age > YTDLP_MAX_AGE_DAYS => vec![format!(
+            "yt-dlp {yt} is {age} days old; TikTok extraction often needs a recent release. Update with --update or menu option 4."
+        )],
+        Some(_) => vec![],
+    })
+}
+
 async fn first_line(exe: &Path, args: &[&str]) -> Result<String> {
     let out = command(exe)
         .args(args)
@@ -180,5 +210,36 @@ pub async fn update_yt_dlp(tools: &Tools) -> Result<String> {
                 log.trim()
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::days_from_civil;
+
+    #[test]
+    fn version_checks() {
+        let today = days_from_civil(2026, 12, 18);
+        assert_eq!(yt_dlp_age_days("2026.12.12", today), Some(6));
+        assert_eq!(yt_dlp_age_days("2026.12.12.231105", today), Some(6));
+        assert_eq!(yt_dlp_age_days("garbage", today), None);
+        let ok = check_versions(
+            "2026.12.12",
+            "ffmpeg version 9.0",
+            "ffprobe version 9.0",
+            today,
+        )
+        .unwrap();
+        assert!(ok.is_empty());
+        let old = check_versions(
+            "2025.01.01",
+            "ffmpeg version 9.0",
+            "ffprobe version 9.0",
+            today,
+        )
+        .unwrap();
+        assert!(old[0].contains("days old"));
+        assert!(check_versions("2026.12.12", "Python 3", "ffprobe version 9", today).is_err());
     }
 }

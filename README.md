@@ -46,7 +46,7 @@ cargo test; cargo clippy --all-targets -- -D warnings
 .\package.ps1          # -> dist\TikTokDownloader (exe, config.toml, bin\ tools from PATH, licenses\)
 ```
 
-Development tools: `winget install yt-dlp.yt-dlp Gyan.FFmpeg` plus Rust via rustup.
+Development tools: `winget install yt-dlp.yt-dlp Gyan.FFmpeg` plus Rust via rustup. The app icon (`assets\icon.ico`) is embedded at build time by `build.rs`, which needs `rc.exe` from the Windows SDK (installed with the MSVC build tools).
 Check `licenses\THIRD-PARTY.txt` before you redistribute the bundled FFmpeg build.
 
 ## Troubleshooting
@@ -57,4 +57,5 @@ Check `licenses\THIRD-PARTY.txt` before you redistribute the bundled FFmpeg buil
   option 4 or `--update`).
 - **"another instance is already downloading this profile"**: another running instance holds the
   lock for that profile. The lock is released when that instance exits.
-- Log file: `logs\downloader.log`.
+- Logs: `logs\downloader.log` (whole app) and `logs\<username>.log` (per-profile history of sessions, failures and summaries).
+- A startup warning that yt-dlp is old means it is more than 90 days old: update it.

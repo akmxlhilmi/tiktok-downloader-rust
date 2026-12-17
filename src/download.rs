@@ -224,6 +224,17 @@ async fn process_profile(
     check_writable(&out_dir)?;
     let _lock = lock_profile(&app.paths.data, &row.output_dir)?;
     app.db(|d| d.set_session_profile(session, row.id, "running", false))?;
+    let plog = ProfileLog(app.paths.logs.join(format!("{}.log", row.output_dir)));
+    plog.write(&format!(
+        "=== session {session}: @{} ({}) -> {}",
+        profile.username,
+        if matches!(source, Source::Retry(_)) {
+            "retry"
+        } else {
+            "full scan"
+        },
+        out_dir.display()
+    ));
 
     println!("\n[INFO] Profile: @{} ({idx}/{total})", profile.username);
     println!("[INFO] Output: {}", out_dir.display());
@@ -236,6 +247,7 @@ async fn process_profile(
             let (cands, complete, err) = discover(app, profile, opts, cancel).await?;
             if let Some(e) = &err {
                 println!("[WARN] Enumeration stopped early: {e}");
+                plog.write(&format!("[WARN] Enumeration stopped early: {e}"));
             }
             if opts.limit.is_some() {
                 println!("[WARN] --limit used: discovery is intentionally incomplete.");
@@ -363,7 +375,7 @@ async fn process_profile(
     }
 
     let stats = download_queue(
-        app, session, &row, &out_dir, queue, cancel, pool, idx, total,
+        app, session, &row, &out_dir, queue, cancel, pool, idx, total, &plog,
     )
     .await;
     c.verified = stats.verified;
@@ -383,36 +395,46 @@ async fn process_profile(
     };
     app.db(|d| d.set_session_profile(session, row.id, status, complete))?;
 
-    println!("\nDownload session finished");
-    println!("Profile: @{}", profile.username);
-    println!(
-        "Discovered:          {} posts{}",
-        c.discovered,
-        if complete {
-            ""
-        } else {
-            " (INCOMPLETE discovery)"
-        }
-    );
-    println!("Video posts:         {}", c.video_posts);
-    println!("Non-video skipped:   {}", c.nonvideo);
+    let mut sum = String::new();
+    let mut line = |s: String| {
+        sum.push_str(&s);
+        sum.push('\n');
+    };
+    line("Download session finished".into());
+    line(format!("Profile: @{}", profile.username));
+    let note = if complete {
+        ""
+    } else {
+        " (INCOMPLETE discovery)"
+    };
+    line(format!("Discovered:          {} posts{note}", c.discovered));
+    line(format!("Video posts:         {}", c.video_posts));
+    line(format!("Non-video skipped:   {}", c.nonvideo));
     if stats.unknown > 0 {
-        println!("Unknown type skipped:{}", stats.unknown);
+        line(format!("Unknown type skipped:{}", stats.unknown));
     }
     if stats.unavailable + terminal > 0 {
-        println!("Unavailable:         {}", stats.unavailable + terminal);
+        line(format!(
+            "Unavailable:         {}",
+            stats.unavailable + terminal
+        ));
     }
-    println!("Already downloaded:  {}", c.already);
-    println!("Newly verified:      {}", c.verified);
-    println!("Failed:              {}", c.failed);
+    line(format!("Already downloaded:  {}", c.already));
+    line(format!("Newly verified:      {}", c.verified));
+    line(format!("Failed:              {}", c.failed));
     if c.cancelled > 0 {
-        println!("Cancelled:           {}", c.cancelled);
+        line(format!("Cancelled:           {}", c.cancelled));
     }
-    println!("Storage added:       {}", HumanBytes(c.bytes_added as u64));
-    println!("Output: {}", out_dir.display());
+    line(format!(
+        "Storage added:       {}",
+        HumanBytes(c.bytes_added as u64)
+    ));
+    line(format!("Output: {}", out_dir.display()));
+    println!("\n{sum}");
+    plog.write(&sum);
     if c.failed + c.cancelled > 0 {
         println!(
-            "\nFailed/cancelled items can be retried from Download History (or --retry-failed)."
+            "Failed/cancelled items can be retried from Download History (or --retry-failed)."
         );
     }
     Ok(ProfileResult {
@@ -623,6 +645,7 @@ struct Shared {
     cancel: Cancel,
     pool: Pool,
     mp: MultiProgress,
+    plog: ProfileLog,
     speeds: Mutex<HashMap<i64, f64>>,
     active: AtomicUsize,
     done: AtomicU64,
@@ -640,6 +663,7 @@ async fn download_queue(
     pool: Pool,
     idx: usize,
     total: usize,
+    plog: &ProfileLog,
 ) -> Stats {
     let mut stats = Stats::default();
     if queue.is_empty() {
@@ -665,6 +689,7 @@ async fn download_queue(
         cancel: cancel.clone(),
         pool,
         mp: mp.clone(),
+        plog: plog.clone(),
         speeds: Mutex::new(HashMap::new()),
         active: AtomicUsize::new(0),
         done: AtomicU64::new(0),
@@ -820,14 +845,14 @@ async fn run_attempts(s: &Shared, v: &VideoRow, bar: &ProgressBar) -> Outcome {
             }
             ErrKind::Terminal => {
                 record("unavailable", "skipped", None);
-                let _ = s.mp.println(format!("[SKIP] {}: {msg}", v.post_id));
+                s.note(format!("[SKIP] {}: {msg}", v.post_id));
                 return Outcome::Unavailable;
             }
             ErrKind::RateLimited | ErrKind::Transient => {
                 attempt += 1;
                 if attempt > retries {
                     record("failed", "failed", None);
-                    let _ = s.mp.println(format!("[FAIL] {}: {msg}", v.post_id));
+                    s.note(format!("[FAIL] {}: {msg}", v.post_id));
                     return Outcome::Failed;
                 }
                 let wait = backoff(attempt);
@@ -884,7 +909,7 @@ async fn attempt_once(s: &Shared, v: &VideoRow, bar: &ProgressBar) -> Result<Out
                 let _ = s.app.db(|d| {
                     d.set_video_status(v.id, "skipped_unknown", Some("unknown"), Some(reason))
                 });
-                let _ = s.mp.println(format!(
+                s.note(format!(
                     "[SKIP] {}: unknown post type ({reason})",
                     v.post_id
                 ));
@@ -956,7 +981,7 @@ async fn attempt_once(s: &Shared, v: &VideoRow, bar: &ProgressBar) -> Result<Out
         .db(|d| d.complete_video(v.id, &info, ex.upload_date.as_deref()))
         .map_err(|e| JobError::new(ErrKind::Transient, format!("database: {e}")))?;
     let _ = std::fs::remove_dir_all(&staging);
-    let _ = s.mp.println(format!(
+    s.note(format!(
         "[OK]   {name}  {}x{} {} {}",
         info.width,
         info.height,
@@ -964,6 +989,34 @@ async fn attempt_once(s: &Shared, v: &VideoRow, bar: &ProgressBar) -> Result<Out
         HumanBytes(info.bytes as u64)
     ));
     Ok(Outcome::Verified(info.bytes))
+}
+
+/// Appends timestamped lines to `logs\<profile-folder>.log` (human-readable history per profile).
+#[derive(Clone)]
+struct ProfileLog(PathBuf);
+
+impl ProfileLog {
+    fn write(&self, text: &str) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.0)
+        {
+            let ts = crate::db::utc_string(crate::db::now());
+            for l in text.lines().filter(|l| !l.trim().is_empty()) {
+                let _ = writeln!(f, "{ts}  {l}");
+            }
+        }
+    }
+}
+
+impl Shared {
+    /// Prints above the progress bars and records the line in the profile log.
+    fn note(&self, line: String) {
+        self.plog.write(&line);
+        let _ = self.mp.println(line);
+    }
 }
 
 fn quarantine(stage_dir: &Path, file: &Path) {
