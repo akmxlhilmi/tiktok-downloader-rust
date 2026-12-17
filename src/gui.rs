@@ -1,0 +1,2045 @@
+//! Desktop GUI (egui). The download engine runs on a tokio runtime and reports
+//! progress through `download::Event`s, which are drained every frame.
+
+use crate::config::{Config, Paths};
+use crate::db::{Counters, SessionRow};
+use crate::download::{self, App, Event, RunOpts, human_bytes};
+use crate::profile::{self, Profile, folder_name};
+use crate::search::{self, ProfileSummary, SearchError, SearchPage};
+use crate::tools::{self, cancel_pair};
+use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Stroke, vec2};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+const ACCENT: Color32 = Color32::from_rgb(254, 44, 85);
+const CYAN: Color32 = Color32::from_rgb(37, 244, 238);
+const BG: Color32 = Color32::from_rgb(17, 17, 19);
+const SIDEBAR: Color32 = Color32::from_rgb(23, 23, 26);
+const CARD: Color32 = Color32::from_rgb(28, 28, 32);
+const BORDER: Color32 = Color32::from_rgb(58, 58, 64);
+const MUTED: Color32 = Color32::from_rgb(160, 160, 168);
+const GREEN: Color32 = Color32::from_rgb(34, 197, 94);
+const AMBER: Color32 = Color32::from_rgb(245, 158, 11);
+
+pub const ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Home,
+    Search,
+    Downloads,
+    History,
+    Settings,
+    About,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SettingsTab {
+    General,
+    Download,
+    Output,
+    Search,
+    Updater,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Status {
+    Ready,
+    Queued,
+    Scanning,
+    Downloading,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+struct QueueItem {
+    profile: Profile,
+    selected: bool,
+    status: Status,
+    found: Option<usize>,
+    to_download: Option<usize>,
+    done: usize,
+    failed: usize,
+    bytes: i64,
+    already: i64,
+    complete: bool,
+    started: Option<Instant>,
+    error: Option<String>,
+}
+
+impl QueueItem {
+    fn new(profile: Profile) -> Self {
+        Self {
+            profile,
+            selected: true,
+            status: Status::Ready,
+            found: None,
+            to_download: None,
+            done: 0,
+            failed: 0,
+            bytes: 0,
+            already: 0,
+            complete: true,
+            started: None,
+            error: None,
+        }
+    }
+}
+
+struct JobView {
+    username: String,
+    state: String,
+    downloaded: u64,
+    total: Option<u64>,
+    speed: f64,
+}
+
+struct Running {
+    cancel: tokio::sync::watch::Sender<bool>,
+    rx: Receiver<Event>,
+    stopping: bool,
+}
+
+struct Finished {
+    totals: Counters,
+    cancelled: bool,
+    failed: bool,
+    incomplete: bool,
+    folders: Vec<PathBuf>,
+}
+
+pub struct Gui {
+    core: Option<App>,
+    fatal: Option<String>,
+    rt: Arc<tokio::runtime::Runtime>,
+    page: Page,
+    logo: Option<egui::TextureHandle>,
+    versions: (String, String, String),
+    // Downloads
+    add_input: String,
+    add_error: Option<String>,
+    queue: Vec<QueueItem>,
+    running: Option<Running>,
+    jobs: BTreeMap<String, JobView>,
+    log: Vec<String>,
+    finished: Option<Finished>,
+    // Search
+    query: String,
+    results: Vec<ProfileSummary>,
+    checked: Vec<bool>,
+    cursor: Option<String>,
+    seen: HashSet<String>,
+    searching: Option<Receiver<Result<SearchPage, SearchError>>>,
+    search_msg: Option<String>,
+    // History
+    history: Vec<SessionRow>,
+    history_filter: String,
+    retryable: i64,
+    history_dirty: bool,
+    // Settings
+    edit: Config,
+    settings_tab: SettingsTab,
+    settings_msg: Option<(bool, String)>,
+    api_key: String,
+    update_rx: Option<Receiver<Result<String, String>>>,
+    update_msg: Option<(bool, String)>,
+}
+
+impl Gui {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        core: Result<(App, (String, String, String)), String>,
+        rt: Arc<tokio::runtime::Runtime>,
+    ) -> Self {
+        apply_theme(&cc.egui_ctx);
+        let logo = eframe::icon_data::from_png_bytes(ICON_PNG)
+            .ok()
+            .map(|icon| {
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                );
+                cc.egui_ctx
+                    .load_texture("logo", img, egui::TextureOptions::LINEAR)
+            });
+        let (core, versions, fatal) = match core {
+            Ok((app, v)) => (Some(app), v, None),
+            Err(e) => (None, Default::default(), Some(e)),
+        };
+        let edit = core.as_ref().map(|a| (*a.cfg).clone()).unwrap_or_default();
+        let mut gui = Self {
+            core,
+            fatal,
+            rt,
+            page: Page::Home,
+            logo,
+            versions,
+            add_input: String::new(),
+            add_error: None,
+            queue: vec![],
+            running: None,
+            jobs: BTreeMap::new(),
+            log: vec![],
+            finished: None,
+            query: String::new(),
+            results: vec![],
+            checked: vec![],
+            cursor: None,
+            seen: HashSet::new(),
+            searching: None,
+            search_msg: None,
+            history: vec![],
+            history_filter: String::new(),
+            retryable: 0,
+            history_dirty: true,
+            edit,
+            settings_tab: SettingsTab::General,
+            settings_msg: None,
+            api_key: String::new(),
+            update_rx: None,
+            update_msg: None,
+        };
+        gui.load_queue();
+        gui
+    }
+
+    // ---------- persistence of the batch queue ----------
+
+    fn queue_file(&self) -> Option<PathBuf> {
+        self.core.as_ref().map(|a| a.paths.data.join("queue.json"))
+    }
+
+    fn load_queue(&mut self) {
+        let Some(path) = self.queue_file() else {
+            return;
+        };
+        let names: Vec<String> = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        for n in names {
+            if let Ok(p) = profile::from_username(&n) {
+                self.queue.push(QueueItem::new(p));
+            }
+        }
+    }
+
+    fn save_queue(&self) {
+        let Some(path) = self.queue_file() else {
+            return;
+        };
+        let names: Vec<&str> = self
+            .queue
+            .iter()
+            .map(|q| q.profile.username.as_str())
+            .collect();
+        if let Ok(s) = serde_json::to_string(&names) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, s).is_ok() {
+                let _ = std::fs::rename(tmp, path);
+            }
+        }
+    }
+
+    fn add_profiles(&mut self, profiles: Vec<Profile>) -> usize {
+        let mut added = 0;
+        for p in profiles {
+            if !self.queue.iter().any(|q| q.profile == p) {
+                self.queue.push(QueueItem::new(p));
+                added += 1;
+            }
+        }
+        self.save_queue();
+        added
+    }
+
+    // ---------- running downloads ----------
+
+    fn start(&mut self, ctx: &egui::Context, retry: bool) {
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+        if self.running.is_some() {
+            return;
+        }
+        let profiles: Vec<Profile> = if retry {
+            let list = core.db(|d| d.profiles_with_retryable()).unwrap_or_default();
+            for (p, _) in &list {
+                if let Ok(pr) = profile::from_username(&p.username) {
+                    self.add_profiles(vec![pr]);
+                }
+            }
+            self.queue.iter_mut().for_each(|q| {
+                q.selected = list.iter().any(|(p, _)| p.username == q.profile.username)
+            });
+            vec![]
+        } else {
+            self.queue
+                .iter()
+                .filter(|q| q.selected)
+                .map(|q| q.profile.clone())
+                .collect()
+        };
+        if !retry && profiles.is_empty() {
+            self.add_error = Some("Select at least one profile in the queue.".into());
+            return;
+        }
+        for q in &mut self.queue {
+            let keep_profile = q.profile.clone();
+            let selected = q.selected;
+            *q = QueueItem::new(keep_profile);
+            q.selected = selected;
+            if selected {
+                q.status = Status::Queued;
+            }
+        }
+        self.jobs.clear();
+        self.log.clear();
+        self.finished = None;
+        let (tx, rx) = channel();
+        let (cancel_tx, cancel) = cancel_pair();
+        let mut app = core;
+        app.events = Some(tx);
+        let ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let opts = RunOpts::default();
+            let r = if retry {
+                download::retry_failed(&app, &opts, &cancel).await
+            } else {
+                download::run_profiles(&app, profiles, &opts, &cancel).await
+            };
+            if let Err(e) = r {
+                app.emit(Event::Log(format!("[FAIL] {e:#}")));
+                app.emit(Event::BatchFinished {
+                    totals: Counters::default(),
+                    cancelled: false,
+                    failed: true,
+                    incomplete: false,
+                });
+            }
+            ctx.request_repaint();
+        });
+        self.running = Some(Running {
+            cancel: cancel_tx,
+            rx,
+            stopping: false,
+        });
+        self.page = Page::Downloads;
+    }
+
+    fn item(&mut self, username: &str) -> Option<&mut QueueItem> {
+        self.queue
+            .iter_mut()
+            .find(|q| q.profile.username == username)
+    }
+
+    fn drain_events(&mut self) {
+        let Some(run) = &self.running else { return };
+        let events: Vec<Event> = run.rx.try_iter().collect();
+        for e in events {
+            match e {
+                Event::Log(l) => {
+                    self.log.push(l);
+                    if self.log.len() > 400 {
+                        self.log.remove(0);
+                    }
+                }
+                Event::ProfileStarted { username, .. } => {
+                    if let Some(q) = self.item(&username) {
+                        q.status = Status::Scanning;
+                        q.started = Some(Instant::now());
+                    }
+                }
+                Event::Scanning { username, found } => {
+                    if let Some(q) = self.item(&username) {
+                        q.found = Some(found);
+                    }
+                }
+                Event::Queued {
+                    username,
+                    discovered,
+                    to_download,
+                    already,
+                    complete,
+                    ..
+                } => {
+                    if let Some(q) = self.item(&username) {
+                        q.found = Some(discovered as usize);
+                        q.to_download = Some(to_download);
+                        q.already = already;
+                        q.complete = complete;
+                        q.status = Status::Downloading;
+                        q.started = Some(Instant::now());
+                    }
+                }
+                Event::JobState {
+                    username,
+                    post_id,
+                    state,
+                } => {
+                    let j = self.jobs.entry(post_id).or_insert(JobView {
+                        username,
+                        state: String::new(),
+                        downloaded: 0,
+                        total: None,
+                        speed: 0.0,
+                    });
+                    j.state = state;
+                }
+                Event::JobProgress {
+                    username,
+                    post_id,
+                    downloaded,
+                    total,
+                    speed,
+                } => {
+                    let j = self.jobs.entry(post_id).or_insert(JobView {
+                        username,
+                        state: "downloading".into(),
+                        downloaded: 0,
+                        total: None,
+                        speed: 0.0,
+                    });
+                    j.downloaded = downloaded;
+                    j.total = total.or(j.total);
+                    j.speed = speed.unwrap_or(0.0);
+                    j.state = "downloading".into();
+                }
+                Event::JobDone {
+                    username,
+                    post_id,
+                    ok,
+                    bytes,
+                } => {
+                    self.jobs.remove(&post_id);
+                    if let Some(q) = self.item(&username) {
+                        q.done += 1;
+                        q.bytes += bytes;
+                        if !ok {
+                            q.failed += 1;
+                        }
+                    }
+                }
+                Event::ProfileFinished {
+                    username,
+                    counters,
+                    complete,
+                    error,
+                } => {
+                    let stopping = self.running.as_ref().is_some_and(|r| r.stopping);
+                    if let Some(q) = self.item(&username) {
+                        q.complete = complete;
+                        q.failed = counters.failed as usize;
+                        q.error = error.clone();
+                        q.status = if error.is_some() || counters.failed > 0 {
+                            Status::Failed
+                        } else if counters.cancelled > 0 || stopping {
+                            Status::Cancelled
+                        } else {
+                            Status::Done
+                        };
+                    }
+                }
+                Event::BatchFinished {
+                    totals,
+                    cancelled,
+                    failed,
+                    incomplete,
+                } => {
+                    for q in &mut self.queue {
+                        if matches!(
+                            q.status,
+                            Status::Queued | Status::Scanning | Status::Downloading
+                        ) {
+                            q.status = Status::Cancelled;
+                        }
+                    }
+                    let folders = self
+                        .core
+                        .as_ref()
+                        .map(|a| {
+                            self.queue
+                                .iter()
+                                .filter(|q| q.selected)
+                                .map(|q| a.paths.output.join(folder_name(&q.profile.username)))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    self.finished = Some(Finished {
+                        totals,
+                        cancelled,
+                        failed,
+                        incomplete,
+                        folders,
+                    });
+                    self.jobs.clear();
+                    self.running = None;
+                    self.history_dirty = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    // ---------- search ----------
+
+    fn run_search(&mut self, ctx: &egui::Context, more: bool) {
+        let Some(core) = &self.core else { return };
+        let q = self.query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        if !more {
+            self.results.clear();
+            self.checked.clear();
+            self.seen.clear();
+            self.cursor = None;
+            let provider = core.cfg.search.provider.clone();
+            let keep = core.cfg.search.recent_search_limit;
+            let _ = core.db(|d| d.add_search(&q, &provider, keep));
+        }
+        self.search_msg = None;
+        let cfg = core.cfg.search.clone();
+        let cursor = if more { self.cursor.clone() } else { None };
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let r = match search::provider_from_config(&cfg) {
+                Ok(p) => search::search_with_retry(p.as_ref(), &q, cursor.as_deref(), &cfg).await,
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
+        self.searching = Some(rx);
+    }
+
+    fn poll_search(&mut self) {
+        let Some(rx) = &self.searching else { return };
+        let Ok(r) = rx.try_recv() else { return };
+        self.searching = None;
+        match r {
+            Ok(page) => {
+                let page = search::rank_and_dedupe(page, &self.query, &mut self.seen);
+                self.checked.extend(page.profiles.iter().map(|_| false));
+                self.results.extend(page.profiles);
+                self.cursor = page.next_cursor;
+                if self.results.is_empty() {
+                    self.search_msg =
+                        Some(format!("No profiles found for \"{}\".", self.query.trim()));
+                }
+            }
+            Err(e) => self.search_msg = Some(e.to_string()),
+        }
+    }
+
+    fn poll_update(&mut self) {
+        let Some(rx) = &self.update_rx else { return };
+        if let Ok(r) = rx.try_recv() {
+            self.update_rx = None;
+            self.update_msg = Some(match r {
+                Ok(m) => (true, m),
+                Err(e) => (false, e),
+            });
+            if let Some(core) = &self.core {
+                let t = core.tools.clone();
+                if let Ok(v) = self.rt.block_on(t.versions()) {
+                    self.versions = v;
+                }
+            }
+        }
+    }
+}
+
+// ======================= theme & small widgets =======================
+
+fn apply_theme(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = BG;
+    v.window_fill = CARD;
+    v.extreme_bg_color = Color32::from_rgb(12, 12, 14);
+    v.faint_bg_color = Color32::from_rgb(24, 24, 28);
+    v.selection.bg_fill = ACCENT.linear_multiply(0.6);
+    v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    v.hyperlink_color = CYAN;
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(38, 38, 44);
+    v.widgets.inactive.bg_fill = Color32::from_rgb(38, 38, 44);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(52, 52, 60);
+    v.widgets.active.weak_bg_fill = Color32::from_rgb(64, 64, 72);
+    for w in [
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+    ] {
+        w.corner_radius = CornerRadius::same(6);
+    }
+    ctx.set_visuals_of(egui::Theme::Dark, v);
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = vec2(8.0, 8.0);
+        s.spacing.button_padding = vec2(12.0, 6.0);
+        s.text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+        s.text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+        s.text_styles
+            .insert(egui::TextStyle::Heading, egui::FontId::proportional(22.0));
+    });
+}
+
+fn card() -> egui::Frame {
+    egui::Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(14))
+}
+
+fn primary(text: &str) -> egui::Button<'static> {
+    egui::Button::new(
+        RichText::new(text.to_string())
+            .color(Color32::WHITE)
+            .strong(),
+    )
+    .fill(ACCENT)
+    .min_size(vec2(0.0, 32.0))
+}
+
+fn secondary(text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.to_string()).color(Color32::WHITE))
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::new(1.0, BORDER))
+        .min_size(vec2(0.0, 32.0))
+}
+
+fn page_header(ui: &mut egui::Ui, icon: &str, title: &str, subtitle: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(icon).size(30.0).color(Color32::WHITE));
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new(title)
+                    .size(22.0)
+                    .strong()
+                    .color(Color32::WHITE),
+            );
+            ui.label(RichText::new(subtitle).color(MUTED));
+        });
+    });
+    ui.add_space(8.0);
+}
+
+/// Round avatar with the profile's initial (no profile pictures are fetched).
+fn avatar(ui: &mut egui::Ui, name: &str, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
+    let hue = name
+        .bytes()
+        .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32))
+        % 3;
+    let fill = [ACCENT, CYAN, Color32::from_rgb(139, 92, 246)][hue as usize];
+    ui.painter()
+        .circle_filled(rect.center(), size / 2.0, fill.linear_multiply(0.85));
+    let initial = name
+        .trim_start_matches('@')
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_ascii_uppercase();
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        initial,
+        egui::FontId::proportional(size * 0.45),
+        Color32::BLACK,
+    );
+}
+
+fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let size = vec2(42.0, 22.0);
+    let (rect, mut resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool_responsive(resp.id, *on);
+    let r = rect.height() / 2.0;
+    let bg = if *on { ACCENT } else { Color32::from_gray(70) };
+    ui.painter().rect_filled(rect, CornerRadius::same(11), bg);
+    let cx = egui::lerp((rect.left() + r)..=(rect.right() - r), t);
+    ui.painter()
+        .circle_filled(egui::pos2(cx, rect.center().y), r - 3.0, Color32::WHITE);
+    resp
+}
+
+fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(color.linear_multiply(0.25))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(10, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).color(color).size(12.5).strong());
+        });
+}
+
+fn status_badge(ui: &mut egui::Ui, s: Status) {
+    let (t, c) = match s {
+        Status::Ready => ("Ready", MUTED),
+        Status::Queued => ("Queued", MUTED),
+        Status::Scanning => ("Scanning", CYAN),
+        Status::Downloading => ("Downloading", CYAN),
+        Status::Done => ("Completed", GREEN),
+        Status::Failed => ("Failed", ACCENT),
+        Status::Cancelled => ("Cancelled", AMBER),
+    };
+    badge(ui, t, c);
+}
+
+fn open_folder(path: &Path) {
+    let _ = std::fs::create_dir_all(path);
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+}
+
+fn fmt_count(n: Option<u64>) -> String {
+    match n {
+        None => "Unknown".into(),
+        Some(n) if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
+        Some(n) if n >= 1_000 => format!("{:.1}K", n as f64 / 1e3),
+        Some(n) => n.to_string(),
+    }
+}
+
+fn fmt_eta(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+/// Parses one or more profile URLs / @usernames separated by spaces, commas or newlines.
+fn parse_many(input: &str) -> Result<Vec<Profile>, String> {
+    let mut out = vec![];
+    for part in input
+        .split([',', ' ', '\n', '\r', '\t'])
+        .filter(|s| !s.trim().is_empty())
+    {
+        let p = profile::parse_input(part).map_err(|e| format!("'{part}': {e}"))?;
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    if out.is_empty() {
+        return Err("Enter a profile URL or @username.".into());
+    }
+    Ok(out)
+}
+
+// ======================= the app =======================
+
+impl eframe::App for Gui {
+    /// Closing the window mid-download: cancel and wait for yt-dlp/ffmpeg to be
+    /// killed, otherwise they would outlive the app (Windows doesn't kill children).
+    fn on_exit(&mut self) {
+        let Some(run) = &self.running else { return };
+        let _ = run.cancel.send(true);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match run.rx.recv_timeout(left) {
+                Ok(Event::BatchFinished { .. }) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.drain_events();
+        self.poll_search();
+        self.poll_update();
+        if self.running.is_some() || self.searching.is_some() || self.update_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+
+        egui::Panel::left("nav")
+            .exact_size(200.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(SIDEBAR)
+                    .inner_margin(egui::Margin::same(12)),
+            )
+            .show(ui, |ui| self.sidebar(ui));
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::same(22)),
+            )
+            .show(ui, |ui| {
+                if let Some(err) = self.fatal.clone() {
+                    self.fatal_page(ui, &err);
+                    return;
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| match self.page {
+                        Page::Home => self.home(ui),
+                        Page::Search => self.search_page(ui, &ctx),
+                        Page::Downloads => self.downloads(ui, &ctx),
+                        Page::History => self.history_page(ui, &ctx),
+                        Page::Settings => self.settings(ui, &ctx),
+                        Page::About => self.about(ui),
+                    });
+            });
+    }
+}
+
+impl Gui {
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if let Some(t) = &self.logo {
+                ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                    t.id(),
+                    vec2(40.0, 40.0),
+                )));
+            }
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("TikTok Downloader")
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                ui.label(RichText::new("(Rust)").color(MUTED));
+            });
+        });
+        ui.add_space(14.0);
+        let busy = self.running.is_some();
+        for (page, icon, label) in [
+            (Page::Home, "🏠", "Home"),
+            (Page::Search, "🔍", "Search"),
+            (Page::Downloads, "⬇", "Downloads"),
+            (Page::History, "🕘", "History"),
+            (Page::Settings, "⚙", "Settings"),
+            (Page::About, "ℹ", "About"),
+        ] {
+            let sel = self.page == page;
+            let mut text = format!("{icon}   {label}");
+            if page == Page::Downloads && busy {
+                text.push_str("  ●");
+            }
+            let b = egui::Button::new(RichText::new(text).color(Color32::WHITE).size(15.0))
+                .fill(if sel { ACCENT } else { Color32::TRANSPARENT })
+                .stroke(Stroke::NONE)
+                .min_size(vec2(ui.available_width(), 34.0));
+            if ui.add(b.right_text("")).clicked() {
+                self.page = page;
+                if page == Page::History {
+                    self.history_dirty = true;
+                }
+            }
+        }
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            ui.label(
+                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .color(MUTED)
+                    .size(12.0),
+            );
+        });
+    }
+
+    fn fatal_page(&self, ui: &mut egui::Ui, err: &str) {
+        page_header(
+            ui,
+            "⚠",
+            "Cannot start",
+            "The downloader needs attention before it can run",
+        );
+        card().show(ui, |ui| {
+            ui.label(RichText::new(err).color(Color32::WHITE));
+        });
+        if let Ok(dir) = crate::config::exe_dir()
+            && ui.add(secondary("📁  Open program folder")).clicked()
+        {
+            open_folder(&dir);
+        }
+    }
+
+    // ---------------- Home ----------------
+
+    fn home(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(30.0);
+        ui.vertical_centered(|ui| {
+            ui.horizontal(|ui| {
+                let w = 500.0;
+                ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                if let Some(t) = &self.logo {
+                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                        t.id(),
+                        vec2(72.0, 72.0),
+                    )));
+                }
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("TikTok Downloader (Rust)")
+                            .size(30.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.label(
+                        RichText::new("Download entire TikTok profile videos in highest quality")
+                            .size(15.0)
+                            .color(MUTED),
+                    );
+                });
+            });
+        });
+        ui.add_space(36.0);
+        let cards = [
+            (
+                "🔍",
+                "Search User",
+                "Find and select\nTikTok account",
+                Page::Search,
+            ),
+            (
+                "🔗",
+                "Enter Profile URL",
+                "Paste a TikTok profile link\n(e.g. https://tiktok.com/@user)",
+                Page::Downloads,
+            ),
+            (
+                "📚",
+                "Batch Download",
+                "Download multiple\nprofiles at once",
+                Page::Downloads,
+            ),
+        ];
+        let gap = 16.0;
+        let w = ((ui.available_width() - gap * 2.0) / 3.0).clamp(180.0, 260.0);
+        ui.horizontal(|ui| {
+            ui.add_space(((ui.available_width() - (w * 3.0 + gap * 2.0)) / 2.0).max(0.0));
+            for (icon, title, sub, page) in cards {
+                let resp = card()
+                    .show(ui, |ui| {
+                        ui.set_width(w - 30.0);
+                        ui.set_height(120.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new(icon).size(34.0).color(Color32::WHITE));
+                            ui.label(
+                                RichText::new(title)
+                                    .size(17.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            ui.label(RichText::new(sub).color(MUTED));
+                        });
+                    })
+                    .response
+                    .interact(egui::Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_stroke(
+                        resp.rect,
+                        CornerRadius::same(8),
+                        Stroke::new(1.5, ACCENT),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.page = page;
+                }
+                ui.add_space(gap - 8.0);
+            }
+        });
+        ui.add_space(30.0);
+        let queued = self.queue.len();
+        let retry = self
+            .core
+            .as_ref()
+            .and_then(|a| a.db(|d| d.retryable_count()).ok())
+            .unwrap_or(0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{queued} profile(s) in the queue  •  {retry} unfinished video(s) to resume"
+                ))
+                .color(MUTED),
+            );
+        });
+    }
+
+    // ---------------- Search ----------------
+
+    fn search_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        page_header(
+            ui,
+            "🔍",
+            "Search TikTok Users",
+            "Search by username or display name",
+        );
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+        let provider = core.cfg.search.provider.clone();
+        if provider == "disabled" {
+            card().show(ui, |ui| {
+                ui.label(RichText::new("Search is turned off").strong().color(AMBER));
+                ui.label("yt-dlp can't search TikTok, so name search needs a search provider. Turn it on in Settings → Search (Brave Search API key required). Results come from a web index and can be incomplete.");
+                if ui.add(secondary("⚙  Open search settings")).clicked() {
+                    self.page = Page::Settings;
+                    self.settings_tab = SettingsTab::Search;
+                }
+            });
+            ui.add_space(10.0);
+            ui.label("You can still add an exact @username or profile URL on the Downloads page.");
+            if ui.add(primary("Go to Downloads")).clicked() {
+                self.page = Page::Downloads;
+            }
+            return;
+        }
+        let busy = self.searching.is_some();
+        ui.horizontal(|ui| {
+            let te = ui.add(
+                egui::TextEdit::singleline(&mut self.query)
+                    .hint_text("username or display name")
+                    .desired_width(ui.available_width() - 110.0)
+                    .min_size(vec2(0.0, 32.0)),
+            );
+            let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ui.add_enabled(!busy, primary("Search")).clicked() || enter) && !busy {
+                self.run_search(ctx, false);
+            }
+        });
+        let recent = core.db(|d| d.recent_searches(8)).unwrap_or_default();
+        if !recent.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Recent:").color(MUTED));
+                for r in recent {
+                    if ui.small_button(&r).clicked() && !busy {
+                        self.query = r;
+                        self.run_search(ctx, false);
+                    }
+                }
+            });
+        }
+        if busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Searching…");
+            });
+        }
+        if let Some(m) = &self.search_msg {
+            ui.label(RichText::new(m).color(AMBER));
+        }
+        if self.results.is_empty() {
+            return;
+        }
+        ui.label(
+            RichText::new(format!(
+                "Found {} users  (web index results; follower counts are not provided)",
+                self.results.len()
+            ))
+            .color(MUTED),
+        );
+        for i in 0..self.results.len() {
+            let p = self.results[i].clone();
+            let sel = self.checked[i];
+            let frame = card().stroke(Stroke::new(
+                if sel { 1.5 } else { 1.0 },
+                if sel { ACCENT } else { BORDER },
+            ));
+            let resp = frame
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        avatar(ui, &p.username, 38.0);
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(p.display_name.as_deref().unwrap_or(&p.username))
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                                if p.verified == Some(true) {
+                                    ui.label(RichText::new("✔").color(CYAN));
+                                }
+                            });
+                            ui.label(RichText::new(format!("@{}", p.username)).color(MUTED));
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.checkbox(&mut self.checked[i], "");
+                            ui.label(format!(
+                                "{} Followers  |  {} Videos",
+                                fmt_count(p.follower_count),
+                                fmt_count(p.video_count)
+                            ));
+                            ui.hyperlink_to("open", &p.profile_url);
+                        });
+                    });
+                })
+                .response
+                .interact(egui::Sense::click());
+            if resp.clicked() {
+                self.checked[i] = !self.checked[i];
+            }
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let picked: Vec<Profile> = self
+                .results
+                .iter()
+                .zip(&self.checked)
+                .filter(|(_, c)| **c)
+                .filter_map(|(p, _)| profile::from_username(&p.username).ok())
+                .collect();
+            let n = picked.len();
+            if ui
+                .add_enabled(n > 0, secondary(&format!("＋  Add {n} to queue")))
+                .clicked()
+            {
+                self.add_profiles(picked.clone());
+                self.page = Page::Downloads;
+            }
+            if ui
+                .add_enabled(
+                    n > 0 && self.running.is_none(),
+                    primary(&format!("⬇  Download {n} now")),
+                )
+                .clicked()
+            {
+                self.add_profiles(picked.clone());
+                for q in &mut self.queue {
+                    q.selected = picked.contains(&q.profile);
+                }
+                self.start(ctx, false);
+            }
+            if self.cursor.is_some() && ui.add_enabled(!busy, secondary("Load more")).clicked() {
+                self.run_search(ctx, true);
+            }
+        });
+    }
+
+    // ---------------- Downloads ----------------
+
+    fn downloads(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.running.is_some() {
+            return self.progress_view(ui);
+        }
+        if self.finished.is_some() {
+            return self.finished_view(ui);
+        }
+        ui.horizontal(|ui| {
+            page_header(ui, "📚", "Download Queue", "Manage profiles to download");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let n = self.queue.iter().filter(|q| q.selected).count();
+                if ui
+                    .add_enabled(n > 0, primary(&format!("▶  Start {n}")))
+                    .clicked()
+                {
+                    self.start(ctx, false);
+                }
+                if ui
+                    .add_enabled(!self.queue.is_empty(), secondary("🗑  Clear All"))
+                    .clicked()
+                {
+                    self.queue.clear();
+                    self.save_queue();
+                }
+            });
+        });
+        card().show(ui, |ui| {
+            ui.label(RichText::new("Add profile(s)").strong().color(Color32::WHITE));
+            ui.horizontal(|ui| {
+                let te = ui.add(
+                    egui::TextEdit::singleline(&mut self.add_input)
+                        .hint_text("https://www.tiktok.com/@username  or  @username  (several: separate with spaces)")
+                        .desired_width(ui.available_width() - 110.0)
+                        .min_size(vec2(0.0, 32.0)),
+                );
+                let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.add(primary("＋ Add")).clicked() || enter {
+                    match parse_many(&self.add_input) {
+                        Ok(ps) => {
+                            self.add_profiles(ps);
+                            self.add_input.clear();
+                            self.add_error = None;
+                        }
+                        Err(e) => self.add_error = Some(e),
+                    }
+                }
+            });
+            if let Some(e) = &self.add_error {
+                ui.label(RichText::new(e).color(ACCENT));
+            }
+        });
+        ui.add_space(8.0);
+        if self.queue.is_empty() {
+            ui.label(
+                RichText::new(
+                    "The queue is empty. Add a profile above or pick accounts on the Search page.",
+                )
+                .color(MUTED),
+            );
+            return;
+        }
+        let out_root = self
+            .core
+            .as_ref()
+            .map(|a| a.paths.output.clone())
+            .unwrap_or_default();
+        let mut remove = None;
+        card().show(ui, |ui| {
+            egui::Grid::new("queue")
+                .num_columns(6)
+                .spacing(vec2(18.0, 10.0))
+                .striped(true)
+                .show(ui, |ui| {
+                    for h in ["", "#", "Profile", "Videos", "Output Folder", "Status"] {
+                        ui.label(RichText::new(h).color(MUTED).strong());
+                    }
+                    ui.label("");
+                    ui.end_row();
+                    let mut changed = false;
+                    for (i, q) in self.queue.iter_mut().enumerate() {
+                        changed |= ui.checkbox(&mut q.selected, "").changed();
+                        ui.label((i + 1).to_string());
+                        ui.horizontal(|ui| {
+                            avatar(ui, &q.profile.username, 26.0);
+                            ui.label(
+                                RichText::new(format!("@{}", q.profile.username))
+                                    .color(Color32::WHITE),
+                            );
+                        });
+                        ui.label(q.found.map(|f| f.to_string()).unwrap_or_else(|| "—".into()));
+                        let dir = out_root.join(folder_name(&q.profile.username));
+                        if ui
+                            .link(format!("output\\{}\\", folder_name(&q.profile.username)))
+                            .on_hover_text(dir.display().to_string())
+                            .clicked()
+                        {
+                            open_folder(&dir);
+                        }
+                        status_badge(ui, q.status);
+                        if ui
+                            .small_button("✖")
+                            .on_hover_text("Remove from queue")
+                            .clicked()
+                        {
+                            remove = Some(i);
+                        }
+                        ui.end_row();
+                    }
+                    let _ = changed;
+                });
+        });
+        if let Some(i) = remove {
+            self.queue.remove(i);
+            self.save_queue();
+        }
+    }
+
+    fn progress_view(&mut self, ui: &mut egui::Ui) {
+        let active: Vec<&QueueItem> = self.queue.iter().filter(|q| q.selected).collect();
+        ui.horizontal(|ui| {
+            page_header(
+                ui,
+                "⬇",
+                "Downloading…",
+                &format!("Downloading videos from {} profile(s)", active.len()),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let stopping = self.running.as_ref().is_some_and(|r| r.stopping);
+                let label = if stopping {
+                    "Stopping…"
+                } else {
+                    "⏹  Stop All"
+                };
+                let b = egui::Button::new(RichText::new(label).color(ACCENT))
+                    .stroke(Stroke::new(1.0, ACCENT))
+                    .fill(Color32::TRANSPARENT)
+                    .min_size(vec2(0.0, 32.0));
+                if ui
+                    .add_enabled(!stopping, b)
+                    .on_hover_text("Stops safely; partial downloads resume next time")
+                    .clicked()
+                    && let Some(r) = &mut self.running
+                {
+                    let _ = r.cancel.send(true);
+                    r.stopping = true;
+                }
+            });
+        });
+        let mut total_videos = 0usize;
+        let mut total_done = 0usize;
+        let mut total_bytes = 0i64;
+        let mut total_speed = 0.0;
+        for q in &active {
+            let speed: f64 = self
+                .jobs
+                .values()
+                .filter(|j| j.username == q.profile.username)
+                .map(|j| j.speed)
+                .sum();
+            let partial: u64 = self
+                .jobs
+                .values()
+                .filter(|j| j.username == q.profile.username)
+                .map(|j| j.downloaded)
+                .sum();
+            total_speed += speed;
+            total_bytes += q.bytes + partial as i64;
+            total_videos += q.to_download.unwrap_or(0);
+            total_done += q.done;
+            card().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    avatar(ui, &q.profile.username, 40.0);
+                    ui.vertical(|ui| {
+                        let title = match (q.status, q.found) {
+                            (Status::Scanning, Some(f)) => {
+                                format!("@{}  (scanning… {f} posts found)", q.profile.username)
+                            }
+                            (Status::Scanning, None) => {
+                                format!("@{}  (scanning profile…)", q.profile.username)
+                            }
+                            (_, Some(f)) => format!("@{}  ({f} posts)", q.profile.username),
+                            _ => format!("@{}", q.profile.username),
+                        };
+                        let frac = match q.to_download {
+                            Some(0) => 1.0,
+                            Some(n) => q.done as f32 / n as f32,
+                            None => 0.0,
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(title).strong().color(Color32::WHITE));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                status_badge(ui, q.status);
+                                if q.to_download.is_some() {
+                                    ui.label(
+                                        RichText::new(format!("{:.0}%", frac * 100.0)).strong(),
+                                    );
+                                }
+                            });
+                        });
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .fill(ACCENT)
+                                .desired_height(8.0)
+                                .desired_width(ui.available_width()),
+                        );
+                        let eta = match (q.started, q.to_download) {
+                            (Some(t), Some(n)) if q.done > 0 && n > q.done => fmt_eta(
+                                t.elapsed().as_secs_f64() / q.done as f64 * (n - q.done) as f64,
+                            ),
+                            _ => "—".into(),
+                        };
+                        let mut detail = match q.to_download {
+                            Some(n) => format!(
+                                "{} / {n} new videos  •  {}/s  •  ETA {eta}",
+                                q.done,
+                                human_bytes(speed as u64)
+                            ),
+                            None => "Waiting…".into(),
+                        };
+                        if q.already > 0 {
+                            detail.push_str(&format!("  •  {} already downloaded", q.already));
+                        }
+                        if q.failed > 0 {
+                            detail.push_str(&format!("  •  {} failed", q.failed));
+                        }
+                        if !q.complete {
+                            detail.push_str("  •  discovery incomplete");
+                        }
+                        ui.label(RichText::new(detail).color(MUTED));
+                        if let Some(e) = &q.error {
+                            ui.label(RichText::new(e).color(ACCENT));
+                        }
+                    });
+                });
+            });
+        }
+        if !self.jobs.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Active jobs").strong());
+            for (id, j) in &self.jobs {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("@{} · {id}", j.username))
+                            .monospace()
+                            .color(MUTED),
+                    );
+                    match j.total {
+                        Some(t) if t > 0 && j.state == "downloading" => {
+                            let f = j.downloaded as f32 / t as f32;
+                            ui.add(
+                                egui::ProgressBar::new(f)
+                                    .fill(CYAN)
+                                    .desired_width(220.0)
+                                    .text(format!("{:.0}%", f * 100.0)),
+                            );
+                        }
+                        _ => {
+                            ui.spinner();
+                        }
+                    }
+                    ui.label(RichText::new(&j.state).color(MUTED));
+                });
+            }
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(format!("⬇ Total: {total_done} / {total_videos}"));
+            ui.separator();
+            ui.label(format!("Speed: {}/s", human_bytes(total_speed as u64)));
+            ui.separator();
+            ui.label(format!(
+                "Downloaded: {}",
+                human_bytes(total_bytes.max(0) as u64)
+            ));
+        });
+        self.log_view(ui);
+    }
+
+    fn log_view(&self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("Activity log")
+            .default_open(false)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for l in &self.log {
+                            let c = if l.starts_with("[FAIL]") {
+                                ACCENT
+                            } else if l.starts_with("[WARN]") {
+                                AMBER
+                            } else if l.starts_with("[OK]") {
+                                GREEN
+                            } else {
+                                MUTED
+                            };
+                            ui.label(RichText::new(l).monospace().size(12.5).color(c));
+                        }
+                    });
+            });
+    }
+
+    fn finished_view(&mut self, ui: &mut egui::Ui) {
+        let Some(f) = &self.finished else { return };
+        let (icon, color, title) = if f.cancelled {
+            ("⏹", AMBER, "Download Stopped")
+        } else if f.failed {
+            ("⚠", ACCENT, "Finished with Errors")
+        } else {
+            ("✔", GREEN, "Download Completed")
+        };
+        ui.add_space(20.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(icon).size(48.0).color(color));
+            ui.label(
+                RichText::new(title)
+                    .size(26.0)
+                    .strong()
+                    .color(Color32::WHITE),
+            );
+            let n = f.folders.len();
+            let mut sub = format!("Processed {n} profile(s).");
+            if f.incomplete {
+                sub.push_str(
+                    " Some profiles could not be listed completely; run them again later.",
+                );
+            }
+            if f.cancelled {
+                sub.push_str(" Partial downloads were kept and will resume next time.");
+            }
+            ui.label(RichText::new(sub).color(MUTED));
+        });
+        ui.add_space(18.0);
+        let t = &f.totals;
+        let tiles = [
+            ("🎞", t.verified + t.already, "Total Videos", Color32::WHITE),
+            ("✔", t.verified, "Downloaded", GREEN),
+            ("⊖", t.already + t.nonvideo, "Skipped", MUTED),
+            ("✖", t.failed, "Failed", ACCENT),
+        ];
+        let w = 150.0;
+        ui.horizontal(|ui| {
+            ui.add_space(((ui.available_width() - (w + 16.0) * 4.0) / 2.0).max(0.0));
+            for (icon, n, label, c) in tiles {
+                card().show(ui, |ui| {
+                    ui.set_width(w - 28.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icon).size(26.0).color(c));
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(n.to_string())
+                                    .size(22.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            ui.label(RichText::new(label).color(MUTED).size(12.5));
+                        });
+                    });
+                });
+            }
+        });
+        ui.add_space(6.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Storage added: {}",
+                    human_bytes(t.bytes_added.max(0) as u64)
+                ))
+                .color(MUTED),
+            );
+        });
+        ui.add_space(14.0);
+        let folders = f.folders.clone();
+        ui.horizontal(|ui| {
+            ui.add_space(((ui.available_width() - 520.0) / 2.0).max(0.0));
+            if ui.add(secondary("📁  Open Output Folder")).clicked() {
+                match folders.as_slice() {
+                    [one] => open_folder(one),
+                    _ => {
+                        if let Some(a) = &self.core {
+                            open_folder(&a.paths.output);
+                        }
+                    }
+                }
+            }
+            if ui.add(primary("☰  View History")).clicked() {
+                self.page = Page::History;
+                self.history_dirty = true;
+            }
+            if ui.add(secondary("↩  Back to Queue")).clicked() {
+                self.finished = None;
+            }
+        });
+        ui.add_space(10.0);
+        self.log_view(ui);
+    }
+
+    // ---------------- History ----------------
+
+    fn history_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+        if self.history_dirty {
+            self.history = core.db(|d| d.recent_sessions(100)).unwrap_or_default();
+            self.retryable = core.db(|d| d.retryable_count()).unwrap_or(0);
+            self.history_dirty = false;
+        }
+        ui.horizontal(|ui| {
+            page_header(ui, "🕘", "Download History", "View past download records");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.history_filter)
+                        .hint_text("🔍 Search history…")
+                        .desired_width(200.0),
+                );
+                let n = self.retryable;
+                if ui
+                    .add_enabled(
+                        n > 0 && self.running.is_none(),
+                        primary(&format!("↻  Resume / retry {n}")),
+                    )
+                    .on_hover_text("Retry failed, cancelled and interrupted videos")
+                    .clicked()
+                {
+                    self.start(ctx, true);
+                }
+            });
+        });
+        if self.history.is_empty() {
+            ui.label(RichText::new("No downloads yet.").color(MUTED));
+            return;
+        }
+        let filter = self
+            .history_filter
+            .trim()
+            .trim_start_matches('@')
+            .to_ascii_lowercase();
+        card().show(ui, |ui| {
+            egui::Grid::new("history")
+                .num_columns(8)
+                .spacing(vec2(22.0, 10.0))
+                .striped(true)
+                .show(ui, |ui| {
+                    for h in [
+                        "Date & Time",
+                        "Profile",
+                        "New videos",
+                        "Already had",
+                        "Failed",
+                        "Size",
+                        "Status",
+                        "",
+                    ] {
+                        ui.label(RichText::new(h).color(MUTED).strong());
+                    }
+                    ui.end_row();
+                    for s in &self.history {
+                        if !filter.is_empty()
+                            && !s.profiles.iter().any(|(u, _)| u.contains(&filter))
+                        {
+                            continue;
+                        }
+                        ui.label(&s.started);
+                        ui.horizontal(|ui| match s.profiles.as_slice() {
+                            [] => {
+                                ui.label(RichText::new("—").color(MUTED));
+                            }
+                            [(u, _)] => {
+                                avatar(ui, u, 22.0);
+                                ui.label(format!("@{u}"));
+                            }
+                            many => {
+                                avatar(ui, &many[0].0, 22.0);
+                                ui.label(format!("@{} +{}", many[0].0, many.len() - 1));
+                            }
+                        });
+                        ui.label(s.verified.to_string());
+                        ui.label(s.already.to_string());
+                        ui.label(if s.failed > 0 {
+                            RichText::new(s.failed.to_string()).color(ACCENT)
+                        } else {
+                            RichText::new("0")
+                        });
+                        ui.label(human_bytes(s.bytes.max(0) as u64));
+                        let (t, c) = match s.status.as_str() {
+                            "completed" => ("Completed", GREEN),
+                            "cancelled" => ("Cancelled", AMBER),
+                            "incomplete" => ("Incomplete", AMBER),
+                            "interrupted" => ("Interrupted", AMBER),
+                            "running" => ("Running", CYAN),
+                            _ => ("Failed", ACCENT),
+                        };
+                        badge(ui, t, c);
+                        if let Some((_, dir)) = s.profiles.first()
+                            && ui
+                                .small_button("📁")
+                                .on_hover_text("Open output folder")
+                                .clicked()
+                        {
+                            open_folder(&core.paths.output.join(dir));
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+    }
+
+    // ---------------- Settings ----------------
+
+    fn settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        page_header(
+            ui,
+            "⚙",
+            "Settings",
+            "Configure downloader, quality, and output",
+        );
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+        ui.horizontal_top(|ui| {
+            card().show(ui, |ui| {
+                ui.set_width(150.0);
+                for (tab, label) in [
+                    (SettingsTab::General, "⚙  General"),
+                    (SettingsTab::Download, "⬇  Download"),
+                    (SettingsTab::Output, "📁  Output"),
+                    (SettingsTab::Search, "🔍  Search"),
+                    (SettingsTab::Updater, "↻  Updater"),
+                ] {
+                    let sel = self.settings_tab == tab;
+                    let b = egui::Button::new(RichText::new(label).color(Color32::WHITE))
+                        .fill(if sel { ACCENT } else { Color32::TRANSPARENT })
+                        .min_size(vec2(140.0, 30.0));
+                    if ui.add(b).clicked() {
+                        self.settings_tab = tab;
+                    }
+                }
+            });
+            card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width().min(620.0));
+                match self.settings_tab {
+                    SettingsTab::General => self.settings_general(ui),
+                    SettingsTab::Download => self.settings_download(ui),
+                    SettingsTab::Output => self.settings_output(ui),
+                    SettingsTab::Search => self.settings_search(ui),
+                    SettingsTab::Updater => self.settings_updater(ui, ctx),
+                }
+                if self.settings_tab != SettingsTab::Updater {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.add(primary("💾  Save")).clicked() {
+                            self.save_settings(&core);
+                        }
+                        if ui.add(secondary("Revert")).clicked() {
+                            self.edit = (*core.cfg).clone();
+                            self.settings_msg = None;
+                        }
+                        if let Some((ok, m)) = &self.settings_msg {
+                            ui.label(RichText::new(m).color(if *ok { GREEN } else { ACCENT }));
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    fn setting_row(ui: &mut egui::Ui, title: &str, help: &str, add: impl FnOnce(&mut egui::Ui)) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new(title).strong().color(Color32::WHITE));
+                ui.label(RichText::new(help).color(MUTED).size(12.5));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), add);
+        });
+        ui.add_space(6.0);
+    }
+
+    fn settings_general(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("General").size(17.0).strong());
+        let d = &mut self.edit.download;
+        Self::setting_row(
+            ui,
+            "Concurrent Downloads",
+            "Number of videos to download at the same time (1 is gentlest)",
+            |ui| {
+                egui::ComboBox::from_id_salt("jobs")
+                    .selected_text(d.max_concurrent_downloads.to_string())
+                    .show_ui(ui, |ui| {
+                        for n in 1..=8 {
+                            ui.selectable_value(&mut d.max_concurrent_downloads, n, n.to_string());
+                        }
+                    });
+            },
+        );
+        Self::setting_row(
+            ui,
+            "Video Quality",
+            "Always the highest quality TikTok offers, never re-encoded",
+            |ui| {
+                ui.label(RichText::new("Highest Available").color(Color32::WHITE));
+            },
+        );
+        Self::setting_row(
+            ui,
+            "Videos Only",
+            "Skip photo posts, carousels, audio-only posts and lives",
+            |ui| {
+                toggle(ui, &mut d.video_only);
+            },
+        );
+        Self::setting_row(
+            ui,
+            "Skip Unknown Post Types",
+            "Skip posts that can't be confirmed as videos",
+            |ui| {
+                toggle(ui, &mut d.skip_unknown_post_types);
+            },
+        );
+        Self::setting_row(
+            ui,
+            "Auto Skip Existing",
+            "Skip videos that are already downloaded",
+            |ui| {
+                toggle(ui, &mut d.skip_existing);
+            },
+        );
+    }
+
+    fn settings_download(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Download").size(17.0).strong());
+        let d = &mut self.edit.download;
+        Self::setting_row(
+            ui,
+            "Network Retries",
+            "yt-dlp retries for each request and fragment",
+            |ui| {
+                if ui
+                    .add(egui::DragValue::new(&mut d.retries).range(0..=50))
+                    .changed()
+                {
+                    d.fragment_retries = d.retries;
+                }
+            },
+        );
+        Self::setting_row(
+            ui,
+            "Video Retries",
+            "Extra attempts per video after a failure (with backoff)",
+            |ui| {
+                ui.add(egui::DragValue::new(&mut d.job_retries).range(0..=20));
+            },
+        );
+        Self::setting_row(
+            ui,
+            "Start Spacing (ms)",
+            "Random pause between starting videos, to be gentle on TikTok",
+            |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut d.max_start_interval_ms)
+                        .range(0..=60_000)
+                        .prefix("max "),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut d.min_start_interval_ms)
+                        .range(0..=60_000)
+                        .prefix("min "),
+                );
+            },
+        );
+        Self::setting_row(
+            ui,
+            "Verify Files",
+            "Check every finished file with FFprobe",
+            |ui| {
+                toggle(ui, &mut d.verify_files);
+            },
+        );
+        Self::setting_row(
+            ui,
+            "Resume Partial Downloads",
+            "Continue .part files instead of starting over",
+            |ui| {
+                toggle(ui, &mut d.resume);
+            },
+        );
+    }
+
+    fn settings_output(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Output").size(17.0).strong());
+        ui.label(
+            RichText::new("Videos are saved to <output folder>\\<username>\\YYYYMMDD_videoID.mp4")
+                .color(MUTED),
+        );
+        ui.add_space(6.0);
+        ui.label("Output folder (absolute, or relative to the program folder):");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.edit.app.output_dir).desired_width(f32::INFINITY),
+        );
+        if let Some(core) = &self.core
+            && ui
+                .add(secondary("📁  Open current output folder"))
+                .clicked()
+        {
+            open_folder(&core.paths.output);
+        }
+    }
+
+    fn settings_search(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Search").size(17.0).strong());
+        ui.label(RichText::new("Name search uses the Brave Search API over public TikTok pages. Results can be incomplete or stale, and follower counts are not available. Exact @usernames and URLs never need this.").color(MUTED));
+        ui.add_space(6.0);
+        let s = &mut self.edit.search;
+        Self::setting_row(ui, "Search Provider", "Off, or Brave Search API", |ui| {
+            egui::ComboBox::from_id_salt("provider")
+                .selected_text(if s.provider == "brave" {
+                    "Brave Search API"
+                } else {
+                    "Off"
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut s.provider, "disabled".to_string(), "Off");
+                    ui.selectable_value(&mut s.provider, "brave".to_string(), "Brave Search API");
+                });
+        });
+        Self::setting_row(ui, "Results per Page", "1-20", |ui| {
+            ui.add(egui::DragValue::new(&mut s.page_size).range(1..=20));
+        });
+        Self::setting_row(
+            ui,
+            "Timeout (seconds)",
+            "How long to wait for the provider",
+            |ui| {
+                ui.add(egui::DragValue::new(&mut s.timeout_seconds).range(1..=120));
+            },
+        );
+        ui.add_space(6.0);
+        let has_key =
+            std::env::var(search::BRAVE_KEY_ENV).is_ok() || search::stored_api_key().is_some();
+        ui.label(RichText::new("API key").strong());
+        ui.label(
+            RichText::new(if has_key {
+                "A key is saved."
+            } else {
+                "No key saved."
+            })
+            .color(if has_key { GREEN } else { MUTED }),
+        );
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.api_key)
+                    .password(true)
+                    .hint_text("paste Brave Search API key")
+                    .desired_width(320.0),
+            );
+            if ui
+                .add(secondary("Save key"))
+                .on_hover_text("Stored in Windows Credential Manager, never in config.toml")
+                .clicked()
+            {
+                self.settings_msg = Some(match search::store_api_key(&self.api_key) {
+                    Ok(()) => (
+                        true,
+                        if self.api_key.trim().is_empty() {
+                            "Key removed.".into()
+                        } else {
+                            "Key saved to Windows Credential Manager.".into()
+                        },
+                    ),
+                    Err(e) => (false, format!("Could not save key: {e}")),
+                });
+                self.api_key.clear();
+            }
+        });
+    }
+
+    fn settings_updater(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.label(RichText::new("Updater").size(17.0).strong());
+        ui.label(format!("yt-dlp: {}", self.versions.0));
+        ui.label(RichText::new("TikTok changes often. If downloads start failing, update yt-dlp. The previous version is restored automatically if the update fails.").color(MUTED));
+        ui.add_space(6.0);
+        let busy = self.update_rx.is_some();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!busy && self.running.is_none(), primary("↻  Update yt-dlp"))
+                .clicked()
+                && let Some(core) = &self.core
+            {
+                let tools = core.tools.clone();
+                let (tx, rx) = channel();
+                let ctx = ctx.clone();
+                self.rt.spawn(async move {
+                    let r = tools::update_yt_dlp(&tools)
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(r);
+                    ctx.request_repaint();
+                });
+                self.update_rx = Some(rx);
+                self.update_msg = None;
+            }
+            if busy {
+                ui.spinner();
+                ui.label("Updating…");
+            }
+        });
+        if self.running.is_some() {
+            ui.label(
+                RichText::new("Updates are available when no downloads are running.").color(MUTED),
+            );
+        }
+        if let Some((ok, m)) = &self.update_msg {
+            ui.label(RichText::new(m).color(if *ok { GREEN } else { ACCENT }));
+        }
+    }
+
+    fn save_settings(&mut self, core: &App) {
+        if let Err(e) = self.edit.validate() {
+            self.settings_msg = Some((false, e.to_string()));
+            return;
+        }
+        let paths = Paths::new(&core.paths.root, &self.edit);
+        if let Err(e) = paths.create_all() {
+            self.settings_msg = Some((false, format!("{e:#}")));
+            return;
+        }
+        if let Err(e) = self.edit.save(&core.paths.config) {
+            self.settings_msg = Some((false, format!("{e:#}")));
+            return;
+        }
+        if let Some(c) = &mut self.core {
+            c.cfg = Arc::new(self.edit.clone());
+            c.paths = Arc::new(paths);
+        }
+        self.settings_msg = Some((
+            true,
+            if self.running.is_some() {
+                "Saved. Applies to the next download."
+            } else {
+                "Settings saved."
+            }
+            .into(),
+        ));
+    }
+
+    // ---------------- About ----------------
+
+    fn about(&mut self, ui: &mut egui::Ui) {
+        page_header(ui, "ℹ", "About", "TikTok Downloader (Rust)");
+        card().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(t) = &self.logo {
+                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                        t.id(),
+                        vec2(64.0, 64.0),
+                    )));
+                }
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.label(format!("yt-dlp {}", self.versions.0));
+                    ui.label(&self.versions.1);
+                    ui.label(&self.versions.2);
+                });
+            });
+        });
+        ui.add_space(8.0);
+        card().show(ui, |ui| {
+            ui.label(RichText::new("How it works").strong());
+            ui.label("Lists every accessible post on a profile with yt-dlp, skips photo/audio-only/live posts, downloads each video at the best available quality without re-encoding, checks it with FFprobe, and saves it as output\\<username>\\YYYYMMDD_videoID.mp4. Later runs only fetch new or missing videos.");
+            ui.add_space(4.0);
+            ui.label(RichText::new("Only download videos you own or have permission to download. Private accounts and access restrictions are never bypassed.").color(AMBER));
+        });
+        ui.add_space(8.0);
+        if let Some(core) = &self.core {
+            ui.horizontal_wrapped(|ui| {
+                for (label, path) in [
+                    ("📁 Output", core.paths.output.clone()),
+                    ("📁 Logs", core.paths.logs.clone()),
+                    ("📁 Program folder", core.paths.root.clone()),
+                    ("📄 Licenses", core.paths.root.join("licenses")),
+                ] {
+                    if ui.add(secondary(label)).clicked() {
+                        open_folder(&path);
+                    }
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_never_invented() {
+        assert_eq!(fmt_count(None), "Unknown");
+        assert_eq!(fmt_count(Some(125_400)), "125.4K");
+        assert_eq!(fmt_count(Some(2_500_000)), "2.5M");
+    }
+
+    #[test]
+    fn parses_many_inputs() {
+        let ps = parse_many("@alex, https://www.tiktok.com/@bob?lang=en\n@alex").unwrap();
+        let names: Vec<_> = ps.iter().map(|p| p.username.as_str()).collect();
+        assert_eq!(names, ["alex", "bob"]);
+        assert!(parse_many("   ").is_err());
+        assert!(parse_many("@ok plaintext").is_err());
+    }
+
+    #[test]
+    fn eta_format() {
+        assert_eq!(fmt_eta(3725.0), "01:02:05");
+    }
+}

@@ -1,25 +1,21 @@
 # TikTok Profile Downloader
 
-Portable Windows CLI that downloads every accessible **video** post of a TikTok profile at the
-best available quality (no re-encoding), into `output\<username>\YYYYMMDD_videoID.ext`.
+Portable Windows desktop app (egui) that downloads every accessible **video** post of a TikTok
+profile at the best available quality (no re-encoding), into `output\<username>\YYYYMMDD_videoID.ext`.
 The project specification lives in `CLAUDE.md`.
 
 ## Use
 
-```powershell
-.\tiktok-downloader.exe                                  # interactive menu
-.\tiktok-downloader.exe "https://www.tiktok.com/@user"   # or "@user"; several allowed
-.\tiktok-downloader.exe --search "alex"                  # needs a search provider (below)
-.\tiktok-downloader.exe --retry-failed                   # resume failed / cancelled / interrupted
-.\tiktok-downloader.exe "@user" --dry-run                # show what would download
-.\tiktok-downloader.exe --update                         # update yt-dlp (backup + rollback)
-```
+Double-click `tiktok-downloader.exe`.
 
-Options: `--output DIR`, `--jobs N` (1-16, default 3), `--limit N` (testing aid; first N posts),
-`-y` (skip confirmation after search).
-Exit codes: `0` ok, `1` failures or incomplete discovery, `2` bad input or setup, `130` cancelled.
-Ctrl+C stops safely: partial `.part` files stay in `staging\` and resume on the next run.
-
+- **Downloads**: paste a profile URL or `@username` (several at once, separated by spaces), tick the
+  profiles, press **Start**. Progress shows per profile (videos done/total, speed, ETA from the real
+  completion rate). **Stop All** cancels safely; closing the window does the same. Partial `.part`
+  files stay in `staging\` and resume next time. The queue is saved in `data\queue.json`.
+- **Search**: find accounts by name (needs a search provider, below), tick them, add to the queue.
+- **History**: past sessions; **Resume / retry** re-runs failed, cancelled and interrupted videos.
+- **Settings**: concurrency, videos-only, skip existing, retries, output folder, search provider and
+  API key, yt-dlp update (with automatic rollback).
 ## What it does
 
 1. Lists the profile with yt-dlp (all pages) and stores every post in `data\downloader.db`.
@@ -34,9 +30,9 @@ Ctrl+C stops safely: partial `.part` files stay in `staging\` and resume on the 
 
 ## Search
 
-yt-dlp can't search, so search is **disabled** by default. To enable the Brave Search web-API
-provider, set `[search] provider = "brave"` in `config.toml` and put the key in the
-`BRAVE_SEARCH_API_KEY` environment variable. The results come from a web index: they may be
+yt-dlp can't search, so search is **off** by default. To use the Brave Search web API, pick it in
+Settings → Search and save your key there. The key goes to Windows Credential Manager, never
+`config.toml` (the `BRAVE_SEARCH_API_KEY` environment variable also works). The results come from a web index: they may be
 incomplete, and follower counts show as `Unknown`. An exact `@username` or URL always works.
 
 ## Build and package
@@ -53,8 +49,8 @@ Check `licenses\THIRD-PARTY.txt` before you redistribute the bundled FFmpeg buil
 
 - **"missing required tool(s)"**: put `yt-dlp.exe`, `ffmpeg.exe` and `ffprobe.exe` in `bin\`, or set
   `allow_path_fallback = true` in `config.toml`.
-- **Enumeration stops early or extraction errors**: TikTok changes often, so update yt-dlp (menu
-  option 4 or `--update`).
+- **Enumeration stops early or extraction errors**: TikTok changes often, so update yt-dlp (Settings →
+  Updater).
 - **"another instance is already downloading this profile"**: another running instance holds the
   lock for that profile. The lock is released when that instance exits.
 - Logs: `logs\downloader.log` (whole app) and `logs\<username>.log` (per-profile history of sessions, failures and summaries).
