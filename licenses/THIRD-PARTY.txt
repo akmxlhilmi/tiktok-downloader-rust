@@ -1,0 +1,14 @@
+Bundled third-party programs (bin\)
+
+yt-dlp.exe
+  License: The Unlicense (public domain dedication)
+  Source:  https://github.com/yt-dlp/yt-dlp
+  The standalone Windows build also contains Python and other components
+  under their own licenses; see THIRD_PARTY_LICENSES.txt in the yt-dlp release.
+
+ffmpeg.exe, ffprobe.exe
+  License: GPL v3 for the "full"/"gpl" builds commonly distributed for Windows.
+  Source:  https://ffmpeg.org/download.html  (corresponding source for the exact
+           build must be provided with any redistribution, e.g. the builder's
+           source archive for that release tag)
+  Before redistributing, confirm the license of the specific build you bundle.

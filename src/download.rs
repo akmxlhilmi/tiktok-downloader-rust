@@ -1,0 +1,1061 @@
+//! Batch orchestration: enumeration, reconciliation, the global worker pool,
+//! verification, safe commits and summaries.
+
+use crate::config::{Config, Paths};
+use crate::db::{Counters, Db, MediaInfo, ProfileRow, VideoRow};
+use crate::profile::{Profile, folder_name};
+use crate::tools::{Cancel, Tools, cancel_pair};
+use crate::verify;
+use crate::ytdlp::{self, Candidate, ErrKind, FlatEntry, JobError, PostKind};
+use anyhow::{Context, Result};
+use indicatif::{HumanBytes, MultiProgress, ProgressBar, ProgressStyle};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
+
+#[derive(Clone)]
+pub struct App {
+    pub cfg: Arc<Config>,
+    pub paths: Arc<Paths>,
+    pub tools: Arc<Tools>,
+    pub db: Arc<Mutex<Db>>,
+}
+
+impl App {
+    pub fn db<R>(&self, f: impl FnOnce(&Db) -> Result<R>) -> Result<R> {
+        let guard = self.db.lock().unwrap_or_else(|p| p.into_inner());
+        f(&guard)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RunOpts {
+    pub dry_run: bool,
+    /// Testing aid: only the first N listed posts (marks discovery incomplete).
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Default)]
+pub struct BatchResult {
+    pub failed: bool,
+    pub incomplete: bool,
+    pub cancelled: bool,
+}
+
+impl BatchResult {
+    pub fn exit_code(&self) -> i32 {
+        if self.cancelled {
+            130
+        } else if self.failed || self.incomplete {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+enum Source {
+    Enumerate,
+    Retry(Vec<VideoRow>),
+}
+
+/// Downloads the given profiles in order with one global worker pool.
+pub async fn run_profiles(
+    app: &App,
+    profiles: Vec<Profile>,
+    opts: &RunOpts,
+) -> Result<BatchResult> {
+    let jobs = profiles
+        .into_iter()
+        .map(|p| (p, Source::Enumerate))
+        .collect();
+    run(app, jobs, opts).await
+}
+
+/// Retries failed, cancelled, missing or interrupted videos without re-enumerating.
+pub async fn retry_failed(app: &App, opts: &RunOpts) -> Result<BatchResult> {
+    let list = app.db(|d| d.profiles_with_retryable())?;
+    if list.is_empty() {
+        println!("[OK]   Nothing to retry.");
+        return Ok(BatchResult::default());
+    }
+    let mut jobs = vec![];
+    for (p, _) in list {
+        let rows = app.db(|d| d.retryable_videos(p.id))?;
+        jobs.push((
+            Profile {
+                username: p.username.clone(),
+                canonical_url: p.canonical_url.clone(),
+            },
+            Source::Retry(rows),
+        ));
+    }
+    run(app, jobs, opts).await
+}
+
+async fn run(app: &App, jobs: Vec<(Profile, Source)>, opts: &RunOpts) -> Result<BatchResult> {
+    let (tx, cancel) = cancel_pair();
+    let ctrlc = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            eprintln!("\n[WARN] Cancelling safely... (press Ctrl+C again to force quit)");
+            let _ = tx.send(true);
+            if tokio::signal::ctrl_c().await.is_ok() {
+                std::process::exit(130);
+            }
+        }
+    });
+    let session = app.db(|d| d.start_session())?;
+    let sem = Arc::new(Semaphore::new(app.cfg.download.max_concurrent_downloads));
+    let limit = Arc::new(AtomicUsize::new(app.cfg.download.max_concurrent_downloads));
+    let limiter = Arc::new(Limiter::new(
+        app.cfg.download.min_start_interval_ms,
+        app.cfg.download.max_start_interval_ms,
+    ));
+    let total = jobs.len();
+    let mut result = BatchResult::default();
+    let mut all = Counters::default();
+    for (i, (profile, source)) in jobs.into_iter().enumerate() {
+        if cancel.is_set() {
+            result.cancelled = true;
+            break;
+        }
+        let pool = Pool {
+            sem: sem.clone(),
+            limit: limit.clone(),
+            limiter: limiter.clone(),
+        };
+        match process_profile(
+            app,
+            session,
+            i + 1,
+            total,
+            &profile,
+            source,
+            opts,
+            &cancel,
+            pool,
+        )
+        .await
+        {
+            Ok(r) => {
+                result.failed |= r.counters.failed > 0;
+                result.incomplete |= !r.discovery_complete;
+                result.cancelled |= r.counters.cancelled > 0 || cancel.is_set();
+                add(&mut all, &r.counters);
+            }
+            Err(e) => {
+                println!("[FAIL] @{}: {e:#}", profile.username);
+                tracing::error!(profile = %profile.username, "{e:#}");
+                result.failed = true;
+            }
+        }
+    }
+    let status = if result.cancelled {
+        "cancelled"
+    } else if result.failed {
+        "failed"
+    } else if result.incomplete {
+        "incomplete"
+    } else {
+        "completed"
+    };
+    app.db(|d| d.finish_session(session, status, !result.incomplete, &all))?;
+    ctrlc.abort();
+    if total > 1 {
+        println!(
+            "\nBatch finished ({status}): {} profiles, {} newly verified, {} failed, {} added",
+            total,
+            all.verified,
+            all.failed,
+            HumanBytes(all.bytes_added as u64)
+        );
+    }
+    Ok(result)
+}
+
+fn add(a: &mut Counters, b: &Counters) {
+    a.discovered += b.discovered;
+    a.video_posts += b.video_posts;
+    a.nonvideo += b.nonvideo;
+    a.already += b.already;
+    a.verified += b.verified;
+    a.failed += b.failed;
+    a.cancelled += b.cancelled;
+    a.bytes_added += b.bytes_added;
+}
+
+#[derive(Clone)]
+struct Pool {
+    sem: Arc<Semaphore>,
+    limit: Arc<AtomicUsize>,
+    limiter: Arc<Limiter>,
+}
+
+struct ProfileResult {
+    counters: Counters,
+    discovery_complete: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_profile(
+    app: &App,
+    session: i64,
+    idx: usize,
+    total: usize,
+    profile: &Profile,
+    source: Source,
+    opts: &RunOpts,
+    cancel: &Cancel,
+    pool: Pool,
+) -> Result<ProfileResult> {
+    let row = app.db(|d| {
+        d.assign_profile(
+            &profile.username,
+            &profile.canonical_url,
+            &folder_name(&profile.username),
+        )
+    })?;
+    let out_dir = app.paths.output.join(&row.output_dir);
+    std::fs::create_dir_all(&out_dir)
+        .with_context(|| format!("cannot create {}", out_dir.display()))?;
+    check_writable(&out_dir)?;
+    let _lock = lock_profile(&app.paths.data, &row.output_dir)?;
+    app.db(|d| d.set_session_profile(session, row.id, "running", false))?;
+
+    println!("\n[INFO] Profile: @{} ({idx}/{total})", profile.username);
+    println!("[INFO] Output: {}", out_dir.display());
+    println!("[INFO] Quality: Highest available | Content: Video only");
+
+    let mut c = Counters::default();
+    let (candidates, complete) = match source {
+        Source::Enumerate => {
+            println!("[INFO] Enumerating accessible profile posts...");
+            let (cands, complete, err) = discover(app, profile, opts, cancel).await?;
+            if let Some(e) = &err {
+                println!("[WARN] Enumeration stopped early: {e}");
+            }
+            if opts.limit.is_some() {
+                println!("[WARN] --limit used: discovery is intentionally incomplete.");
+            }
+            (cands, complete)
+        }
+        Source::Retry(rows) => {
+            println!(
+                "[INFO] Retrying {} unfinished video(s) from history",
+                rows.len()
+            );
+            let cands = rows
+                .into_iter()
+                .map(|r| Candidate {
+                    id: r.post_id,
+                    url: r.post_url,
+                    upload_date: None,
+                    account_id: None,
+                    display_name: None,
+                    photo_hint: false,
+                })
+                .collect();
+            (cands, true)
+        }
+    };
+
+    if let Some(acc) = candidates.iter().find_map(|c| c.account_id.clone()) {
+        let name = candidates.iter().find_map(|c| c.display_name.clone());
+        if let Some(note) = app.db(|d| d.bind_account(&row, &acc, name.as_deref()))? {
+            println!("[WARN] {note}");
+        }
+    }
+
+    // Persist every discovered candidate before downloading anything.
+    {
+        let guard = app.db.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = guard.conn.unchecked_transaction()?;
+        for cand in &candidates {
+            guard.upsert_video(row.id, &cand.id, &cand.url, cand.upload_date.as_deref())?;
+        }
+        tx.commit()?;
+    }
+
+    c.discovered = candidates.len() as i64;
+    let on_disk = scan_output(&out_dir);
+    let dl = &app.cfg.download;
+    let mut queue: Vec<VideoRow> = vec![];
+    let mut photos = 0;
+    let mut terminal = 0;
+    for cand in &candidates {
+        let v = app.db(|d| d.video(row.id, &cand.id))?;
+        if dl.video_only && cand.photo_hint {
+            app.db(|d| d.set_video_status(v.id, "skipped_nonvideo", Some("photo"), None))?;
+            photos += 1;
+            continue;
+        }
+        match v.status.as_str() {
+            "skipped_nonvideo" => {
+                c.nonvideo += 1;
+                continue;
+            }
+            "skipped_unknown" | "unavailable" => {
+                terminal += 1;
+                continue;
+            }
+            "completed" if dl.skip_existing => {
+                if let Some(fp) = &v.filepath {
+                    let p = app.paths.output.join(fp);
+                    let size = std::fs::metadata(&p).map(|m| m.len() as i64).ok();
+                    if size.is_some_and(|s| s > 0 && Some(s) == v.bytes) {
+                        c.already += 1;
+                        continue;
+                    }
+                }
+                app.db(|d| {
+                    d.set_video_status(
+                        v.id,
+                        "missing",
+                        None,
+                        Some("archived file missing or changed"),
+                    )
+                })?;
+            }
+            _ => {}
+        }
+        if dl.skip_existing
+            && let Some(existing) = on_disk.get(&cand.id)
+            && adopt_existing(app, &row, &v, existing, cand.upload_date.as_deref()).await
+        {
+            c.already += 1;
+            continue;
+        }
+        queue.push(app.db(|d| d.video(row.id, &cand.id))?);
+    }
+    c.nonvideo += photos;
+    println!("[OK]   Found {} posts", c.discovered);
+    if photos > 0 {
+        println!("[SKIP] {photos} photo posts");
+    }
+    if terminal > 0 {
+        println!("[SKIP] {terminal} unavailable/unknown-type posts (from earlier runs)");
+    }
+    if c.already > 0 {
+        println!("[SKIP] {} previously downloaded videos", c.already);
+    }
+    if !complete {
+        println!(
+            "[WARN] Discovery INCOMPLETE — older posts may be missing; rerun later to continue."
+        );
+    }
+
+    if opts.dry_run {
+        println!("[DRY]  Would download {} video(s):", queue.len());
+        for v in queue.iter().take(20) {
+            println!("       {}", v.post_url);
+        }
+        if queue.len() > 20 {
+            println!("       ... and {} more", queue.len() - 20);
+        }
+        app.db(|d| d.set_session_profile(session, row.id, "dry-run", complete))?;
+        return Ok(ProfileResult {
+            counters: c,
+            discovery_complete: complete,
+        });
+    }
+
+    let stats = download_queue(
+        app, session, &row, &out_dir, queue, cancel, pool, idx, total,
+    )
+    .await;
+    c.verified = stats.verified;
+    c.failed = stats.failed;
+    c.cancelled = stats.cancelled;
+    c.nonvideo += stats.nonvideo;
+    c.bytes_added = stats.bytes;
+    c.video_posts = c.discovered - c.nonvideo - stats.unknown - stats.unavailable - terminal;
+
+    export_archive(app, &row)?;
+    let status = if c.cancelled > 0 {
+        "cancelled"
+    } else if c.failed > 0 {
+        "failed"
+    } else {
+        "completed"
+    };
+    app.db(|d| d.set_session_profile(session, row.id, status, complete))?;
+
+    println!("\nDownload session finished");
+    println!("Profile: @{}", profile.username);
+    println!(
+        "Discovered:          {} posts{}",
+        c.discovered,
+        if complete {
+            ""
+        } else {
+            " (INCOMPLETE discovery)"
+        }
+    );
+    println!("Video posts:         {}", c.video_posts);
+    println!("Non-video skipped:   {}", c.nonvideo);
+    if stats.unknown > 0 {
+        println!("Unknown type skipped:{}", stats.unknown);
+    }
+    if stats.unavailable + terminal > 0 {
+        println!("Unavailable:         {}", stats.unavailable + terminal);
+    }
+    println!("Already downloaded:  {}", c.already);
+    println!("Newly verified:      {}", c.verified);
+    println!("Failed:              {}", c.failed);
+    if c.cancelled > 0 {
+        println!("Cancelled:           {}", c.cancelled);
+    }
+    println!("Storage added:       {}", HumanBytes(c.bytes_added as u64));
+    println!("Output: {}", out_dir.display());
+    if c.failed + c.cancelled > 0 {
+        println!(
+            "\nFailed/cancelled items can be retried from Download History (or --retry-failed)."
+        );
+    }
+    Ok(ProfileResult {
+        counters: c,
+        discovery_complete: complete,
+    })
+}
+
+async fn discover(
+    app: &App,
+    profile: &Profile,
+    opts: &RunOpts,
+    cancel: &Cancel,
+) -> Result<(Vec<Candidate>, bool, Option<String>)> {
+    let spinner = ProgressBar::new_spinner();
+    spinner.enable_steady_tick(Duration::from_millis(120));
+    let mut seen = HashSet::new();
+    let mut cands = vec![];
+    let mut foreign = 0;
+    let r = ytdlp::enumerate(
+        &app.tools,
+        &profile.canonical_url,
+        &profile.username,
+        opts.limit,
+        cancel,
+        |e| match e {
+            FlatEntry::Post(c) => {
+                // Pinned posts can appear twice; keep the first.
+                if seen.insert(c.id.clone()) {
+                    cands.push(c);
+                    spinner.set_message(format!("{} posts found so far", cands.len()));
+                }
+            }
+            FlatEntry::Foreign(_) => foreign += 1,
+            FlatEntry::Invalid => {}
+        },
+    )
+    .await;
+    spinner.finish_and_clear();
+    if foreign > 0 {
+        println!("[SKIP] {foreign} entries belonging to other accounts");
+    }
+    match r {
+        Ok(o) => Ok((cands, o.complete, o.error)),
+        Err(e) if e.kind == ErrKind::Cancelled => Ok((cands, false, Some("cancelled".into()))),
+        Err(e) => Ok((cands, false, Some(e.msg))),
+    }
+}
+
+fn check_writable(dir: &Path) -> Result<()> {
+    let probe = dir.join(".write-test");
+    std::fs::write(&probe, b"ok").with_context(|| {
+        format!("output folder {} is not writable (disk full or no permission?). Choose another output folder in Settings or with --output.", dir.display())
+    })?;
+    let _ = std::fs::remove_file(probe);
+    Ok(())
+}
+
+/// Prevents two program instances from modifying the same profile at once.
+/// The OS releases the lock automatically if the process dies.
+fn lock_profile(data: &Path, dir: &str) -> Result<std::fs::File> {
+    let locks = data.join("locks");
+    std::fs::create_dir_all(&locks)?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(locks.join(format!("{dir}.lock")))?;
+    f.try_lock()
+        .map_err(|_| anyhow::anyhow!("another instance is already downloading this profile"))?;
+    Ok(f)
+}
+
+/// Maps post id -> media file already present in the profile folder.
+/// shortcut: assumes the id is the last '_'-separated part of the file stem (true for the
+/// default template); custom templates without that shape just re-download.
+fn scan_output(dir: &Path) -> HashMap<String, PathBuf> {
+    let mut m = HashMap::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        let ext = p
+            .extension()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !p.is_file() || matches!(ext.as_str(), "part" | "ytdl" | "tmp" | "json" | "") {
+            continue;
+        }
+        if let Some(id) = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.rsplit('_').next())
+            && !id.is_empty()
+            && id.chars().all(|c| c.is_ascii_digit())
+        {
+            m.insert(id.to_string(), p);
+        }
+    }
+    m
+}
+
+/// A valid file already on disk (e.g. after a crash before the DB commit) is adopted.
+async fn adopt_existing(
+    app: &App,
+    row: &ProfileRow,
+    v: &VideoRow,
+    path: &Path,
+    upload_date: Option<&str>,
+) -> bool {
+    let info = if app.cfg.download.verify_files {
+        match verify::verify(&app.tools.ffprobe, path, None).await {
+            Ok(i) => i,
+            Err(_) => return false,
+        }
+    } else {
+        MediaInfo {
+            bytes: std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0),
+            ..Default::default()
+        }
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let info = MediaInfo {
+        filepath: format!("{}/{}", row.output_dir, name),
+        ..info
+    };
+    app.db(|d| d.complete_video(v.id, &info, upload_date))
+        .is_ok()
+}
+
+fn export_archive(app: &App, row: &ProfileRow) -> Result<()> {
+    let ids = app.db(|d| d.completed_ids(row.id))?;
+    let text: String = ids.iter().map(|i| format!("tiktok {i}\n")).collect();
+    let path = app.paths.archive.join(format!("{}.txt", row.output_dir));
+    let tmp = path.with_extension("txt.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Spaces out job starts by a random interval in [min, max] ms; rate-limit
+/// responses push the next start further out.
+struct Limiter {
+    next: tokio::sync::Mutex<Instant>,
+    min: u64,
+    max: u64,
+}
+
+fn rand_u64() -> u64 {
+    use std::hash::BuildHasher;
+    std::collections::hash_map::RandomState::new().hash_one(Instant::now())
+}
+
+impl Limiter {
+    fn new(min: u64, max: u64) -> Self {
+        Self {
+            next: tokio::sync::Mutex::new(Instant::now()),
+            min,
+            max,
+        }
+    }
+    async fn wait(&self) {
+        let mut next = self.next.lock().await;
+        tokio::time::sleep_until((*next).into()).await;
+        let gap = self.min + rand_u64() % (self.max - self.min + 1);
+        *next = Instant::now() + Duration::from_millis(gap);
+    }
+    async fn penalize(&self, d: Duration) {
+        let mut next = self.next.lock().await;
+        *next = (*next).max(Instant::now() + d);
+    }
+}
+
+/// Exponential backoff with jitter: 5s, 10s, 20s... capped at 2 minutes.
+fn backoff(attempt: u32) -> Duration {
+    let base = 5u64.saturating_mul(1 << attempt.min(5)).min(120);
+    Duration::from_millis(base * 1000 + rand_u64() % 2000)
+}
+
+#[derive(Default)]
+struct Stats {
+    verified: i64,
+    failed: i64,
+    cancelled: i64,
+    nonvideo: i64,
+    unknown: i64,
+    unavailable: i64,
+    bytes: i64,
+}
+
+enum Outcome {
+    Verified(i64),
+    NonVideo,
+    Unknown,
+    Unavailable,
+    Failed,
+    Cancelled,
+}
+
+struct Shared {
+    app: App,
+    session: i64,
+    profile: ProfileRow,
+    out_dir: PathBuf,
+    stage_dir: PathBuf,
+    cancel: Cancel,
+    pool: Pool,
+    mp: MultiProgress,
+    speeds: Mutex<HashMap<i64, f64>>,
+    active: AtomicUsize,
+    done: AtomicU64,
+    failed: AtomicU64,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_queue(
+    app: &App,
+    session: i64,
+    row: &ProfileRow,
+    out_dir: &Path,
+    queue: Vec<VideoRow>,
+    cancel: &Cancel,
+    pool: Pool,
+    idx: usize,
+    total: usize,
+) -> Stats {
+    let mut stats = Stats::default();
+    if queue.is_empty() {
+        println!("[OK]   Nothing new to download.");
+        return stats;
+    }
+    let n = queue.len() as u64;
+    let mp = MultiProgress::new();
+    let overall = mp.add(ProgressBar::new(n));
+    overall.set_style(
+        ProgressStyle::with_template("Profile {prefix} | Completed {pos}/{len} new videos ({percent}%)\n[{bar:30}] {percent}% | ETA {eta}\n{msg}")
+            .expect("template")
+            .progress_chars("#>-"),
+    );
+    overall.set_prefix(format!("{idx}/{total}"));
+    overall.enable_steady_tick(Duration::from_millis(500));
+    let shared = Arc::new(Shared {
+        app: app.clone(),
+        session,
+        profile: row.clone(),
+        out_dir: out_dir.to_path_buf(),
+        stage_dir: app.paths.staging.join(&row.output_dir),
+        cancel: cancel.clone(),
+        pool,
+        mp: mp.clone(),
+        speeds: Mutex::new(HashMap::new()),
+        active: AtomicUsize::new(0),
+        done: AtomicU64::new(0),
+        failed: AtomicU64::new(0),
+    });
+    for v in &queue {
+        let _ = app.db(|d| {
+            d.set_video_status(v.id, "queued", None, None)?;
+            d.set_job(session, v.id, "queued", 0, None, None)
+        });
+    }
+    let ticker = {
+        let s = shared.clone();
+        let overall = overall.clone();
+        tokio::spawn(async move {
+            loop {
+                let speed: f64 = s.speeds.lock().map(|m| m.values().sum()).unwrap_or(0.0);
+                overall.set_position(s.done.load(Ordering::Relaxed));
+                overall.set_message(format!(
+                    "Active downloads: {} | Speed: {}/s | Failed: {}\nCtrl+C: Cancel safely",
+                    s.active.load(Ordering::Relaxed),
+                    HumanBytes(speed as u64),
+                    s.failed.load(Ordering::Relaxed)
+                ));
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        })
+    };
+    let mut set = tokio::task::JoinSet::new();
+    for v in queue {
+        set.spawn(job(shared.clone(), v));
+    }
+    while let Some(r) = set.join_next().await {
+        match r.unwrap_or(Outcome::Failed) {
+            Outcome::Verified(b) => {
+                stats.verified += 1;
+                stats.bytes += b;
+            }
+            Outcome::NonVideo => stats.nonvideo += 1,
+            Outcome::Unknown => stats.unknown += 1,
+            Outcome::Unavailable => stats.unavailable += 1,
+            Outcome::Failed => stats.failed += 1,
+            Outcome::Cancelled => stats.cancelled += 1,
+        }
+    }
+    ticker.abort();
+    overall.set_position(shared.done.load(Ordering::Relaxed));
+    overall.finish_and_clear();
+    let _ = std::fs::remove_dir(&shared.stage_dir); // only if empty
+    stats
+}
+
+fn job_bar(s: &Shared, id: &str) -> ProgressBar {
+    let bar = s.mp.add(ProgressBar::new(0));
+    bar.set_style(
+        ProgressStyle::with_template("  Job: {prefix} {bar:20} {percent:>3}% {msg}")
+            .expect("template")
+            .progress_chars("#>-"),
+    );
+    bar.set_prefix(id.to_string());
+    bar
+}
+
+async fn job(s: Arc<Shared>, v: VideoRow) -> Outcome {
+    let mut cancel = s.cancel.clone();
+    let permit = tokio::select! {
+        p = s.pool.sem.clone().acquire_owned() => p.ok(),
+        _ = cancel.wait() => None,
+    };
+    let outcome = match permit {
+        None => Outcome::Cancelled,
+        Some(_permit) => {
+            s.active.fetch_add(1, Ordering::Relaxed);
+            let bar = job_bar(&s, &v.post_id);
+            let o = run_attempts(&s, &v, &bar).await;
+            bar.finish_and_clear();
+            s.mp.remove(&bar);
+            s.speeds.lock().map(|mut m| m.remove(&v.id)).ok();
+            s.active.fetch_sub(1, Ordering::Relaxed);
+            o
+        }
+    };
+    let (state, status) = match &outcome {
+        Outcome::Verified(_) => ("completed", None),
+        Outcome::NonVideo => ("skipped", Some("skipped_nonvideo")),
+        Outcome::Unknown => ("skipped", Some("skipped_unknown")),
+        Outcome::Unavailable => ("skipped", Some("unavailable")),
+        Outcome::Failed => ("failed", Some("failed")),
+        Outcome::Cancelled => ("cancelled", Some("cancelled")),
+    };
+    if let Some(st) = status {
+        // Keep the last error recorded by run_attempts.
+        let _ = s.app.db(|d| {
+            d.conn.execute(
+                "UPDATE videos SET status=?1 WHERE id=?2",
+                rusqlite::params![st, v.id],
+            )?;
+            Ok(())
+        });
+    }
+    let _ = s.app.db(|d| {
+        d.conn.execute(
+            "UPDATE jobs SET state=?1, updated_at=?2 WHERE session_id=?3 AND video_id=?4",
+            rusqlite::params![state, crate::db::now(), s.session, v.id],
+        )?;
+        Ok(())
+    });
+    if matches!(outcome, Outcome::Failed) {
+        s.failed.fetch_add(1, Ordering::Relaxed);
+    }
+    s.done.fetch_add(1, Ordering::Relaxed);
+    outcome
+}
+
+async fn run_attempts(s: &Shared, v: &VideoRow, bar: &ProgressBar) -> Outcome {
+    let retries = s.app.cfg.download.job_retries;
+    let mut attempt = 0u32;
+    loop {
+        let mut cancel = s.cancel.clone();
+        if cancel.is_set() {
+            return Outcome::Cancelled;
+        }
+        bar.set_message("waiting for start slot");
+        tokio::select! {
+            _ = s.pool.limiter.wait() => {}
+            _ = cancel.wait() => return Outcome::Cancelled,
+        }
+        let _ = s.app.db(|d| {
+            d.set_video_status(v.id, "downloading", None, None)?;
+            d.set_job(s.session, v.id, "downloading", attempt + 1, None, None)
+        });
+        let err = match attempt_once(s, v, bar).await {
+            Ok(o) => return o,
+            Err(e) => e,
+        };
+        let msg = err.msg.clone();
+        tracing::warn!(profile = %s.profile.username, post = %v.post_id, attempt, kind = ?err.kind, "{msg}");
+        let tries = attempt + 1;
+        let record = |status: &str, state: &str, next: Option<i64>| {
+            let _ = s.app.db(|d| {
+                d.set_video_status(v.id, status, None, Some(&msg))?;
+                d.set_job(s.session, v.id, state, tries, Some(&msg), next)
+            });
+        };
+        match err.kind {
+            ErrKind::Cancelled => return Outcome::Cancelled,
+            ErrKind::NonVideo => {
+                record("skipped_nonvideo", "skipped", None);
+                let _ = s.app.db(|d| {
+                    d.set_video_status(v.id, "skipped_nonvideo", Some("non-video"), Some(&msg))
+                });
+                return Outcome::NonVideo;
+            }
+            ErrKind::Terminal => {
+                record("unavailable", "skipped", None);
+                let _ = s.mp.println(format!("[SKIP] {}: {msg}", v.post_id));
+                return Outcome::Unavailable;
+            }
+            ErrKind::RateLimited | ErrKind::Transient => {
+                attempt += 1;
+                if attempt > retries {
+                    record("failed", "failed", None);
+                    let _ = s.mp.println(format!("[FAIL] {}: {msg}", v.post_id));
+                    return Outcome::Failed;
+                }
+                let wait = backoff(attempt);
+                if err.kind == ErrKind::RateLimited {
+                    s.pool.limiter.penalize(wait).await;
+                    reduce_concurrency(&s.pool, &s.mp);
+                }
+                record(
+                    "failed",
+                    "retry_wait",
+                    Some(crate::db::now() + wait.as_secs() as i64),
+                );
+                bar.set_message(format!("retry {attempt}/{retries} in {}s", wait.as_secs()));
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = cancel.wait() => return Outcome::Cancelled,
+                }
+            }
+        }
+    }
+}
+
+fn reduce_concurrency(pool: &Pool, mp: &MultiProgress) {
+    let cur = pool.limit.load(Ordering::SeqCst);
+    if cur > 1
+        && pool
+            .limit
+            .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    {
+        let sem = pool.sem.clone();
+        tokio::spawn(async move {
+            if let Ok(p) = sem.acquire_owned().await {
+                p.forget();
+            }
+        });
+        let _ = mp.println(format!(
+            "[WARN] Rate limited: reducing concurrent downloads to {}",
+            cur - 1
+        ));
+    }
+}
+
+async fn attempt_once(s: &Shared, v: &VideoRow, bar: &ProgressBar) -> Result<Outcome, JobError> {
+    let cfg = &s.app.cfg.download;
+    let staging = s.stage_dir.join(&v.post_id);
+    bar.set_message("extracting metadata");
+    let ex = ytdlp::extract(&s.app.tools, cfg, &v.post_url, &staging, &s.cancel).await?;
+    match &ex.kind {
+        PostKind::Video => {}
+        PostKind::NonVideo(reason) => return Err(JobError::new(ErrKind::NonVideo, reason.clone())),
+        PostKind::Unknown(reason) => {
+            if cfg.video_only && cfg.skip_unknown_post_types {
+                let _ = s.app.db(|d| {
+                    d.set_video_status(v.id, "skipped_unknown", Some("unknown"), Some(reason))
+                });
+                let _ = s.mp.println(format!(
+                    "[SKIP] {}: unknown post type ({reason})",
+                    v.post_id
+                ));
+                let _ = std::fs::remove_dir_all(&staging);
+                return Ok(Outcome::Unknown);
+            }
+        }
+    }
+    bar.set_message("downloading");
+    let vid = v.id;
+    let file = ytdlp::download(&s.app.tools, cfg, &ex.info_path, &staging, &s.cancel, |p| {
+        if let Some(t) = p.total {
+            bar.set_length(t);
+        }
+        bar.set_position(p.downloaded);
+        if let Some(sp) = p.speed {
+            bar.set_message(format!("{}/s", HumanBytes(sp as u64)));
+            if let Ok(mut m) = s.speeds.lock() {
+                m.insert(vid, sp);
+            }
+        }
+    })
+    .await?;
+    if let Ok(mut m) = s.speeds.lock() {
+        m.remove(&vid);
+    }
+
+    let _ = s.app.db(|d| {
+        d.set_video_status(v.id, "verifying", None, None)?;
+        d.set_job(s.session, v.id, "verifying", 0, None, None)
+    });
+    bar.set_message("verifying");
+    let info = if cfg.verify_files {
+        match verify::verify(&s.app.tools.ffprobe, &file, ex.has_audio).await {
+            Ok(i) => i,
+            Err(e) => {
+                quarantine(&s.stage_dir, &file);
+                return Err(JobError::new(
+                    ErrKind::Transient,
+                    format!("verification failed: {e}"),
+                ));
+            }
+        }
+    } else {
+        MediaInfo {
+            bytes: std::fs::metadata(&file)
+                .map(|m| m.len() as i64)
+                .unwrap_or(0),
+            ..Default::default()
+        }
+    };
+
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dest = s.out_dir.join(&name);
+    if dest.exists() {
+        // Same post id; the old copy failed reconciliation. Keep it aside, never delete.
+        quarantine(&s.stage_dir, &dest);
+    }
+    move_file(&file, &dest)
+        .map_err(|e| JobError::new(ErrKind::Transient, format!("cannot place file: {e}")))?;
+    let info = MediaInfo {
+        filepath: format!("{}/{}", s.profile.output_dir, name),
+        ..info
+    };
+    s.app
+        .db(|d| d.complete_video(v.id, &info, ex.upload_date.as_deref()))
+        .map_err(|e| JobError::new(ErrKind::Transient, format!("database: {e}")))?;
+    let _ = std::fs::remove_dir_all(&staging);
+    let _ = s.mp.println(format!(
+        "[OK]   {name}  {}x{} {} {}",
+        info.width,
+        info.height,
+        info.codec,
+        HumanBytes(info.bytes as u64)
+    ));
+    Ok(Outcome::Verified(info.bytes))
+}
+
+fn quarantine(stage_dir: &Path, file: &Path) {
+    let q = stage_dir.join("quarantine");
+    let _ = std::fs::create_dir_all(&q);
+    let name = format!(
+        "{}.{}",
+        file.file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default(),
+        crate::db::now()
+    );
+    let _ = move_file(file, &q.join(name));
+}
+
+/// Rename, falling back to copy + rename for cross-volume moves.
+fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    if std::fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    let tmp = to.with_extension("partial-copy");
+    std::fs::copy(from, &tmp)?;
+    std::fs::rename(&tmp, to)?;
+    std::fs::remove_file(from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_output_folder_by_id() {
+        let d = tempfile::tempdir().unwrap();
+        for f in [
+            "20261218_111.mp4",
+            "unknown-date_222.mkv",
+            "20261218_333.mp4.part",
+            "notes.txt",
+            "x_abc.mp4",
+        ] {
+            std::fs::write(d.path().join(f), b"x").unwrap();
+        }
+        let m = scan_output(d.path());
+        let mut ids: Vec<_> = m.keys().cloned().collect();
+        ids.sort();
+        assert_eq!(ids, ["111", "222"]);
+    }
+
+    #[test]
+    fn backoff_is_bounded() {
+        assert!(backoff(1) >= Duration::from_secs(10));
+        assert!(backoff(30) <= Duration::from_secs(122));
+    }
+
+    #[test]
+    fn exit_codes() {
+        assert_eq!(BatchResult::default().exit_code(), 0);
+        assert_eq!(
+            BatchResult {
+                incomplete: true,
+                ..Default::default()
+            }
+            .exit_code(),
+            1
+        );
+        assert_eq!(
+            BatchResult {
+                failed: true,
+                cancelled: true,
+                ..Default::default()
+            }
+            .exit_code(),
+            130
+        );
+    }
+
+    #[test]
+    fn profile_lock_is_exclusive() {
+        let d = tempfile::tempdir().unwrap();
+        let _a = lock_profile(d.path(), "alex").unwrap();
+        assert!(lock_profile(d.path(), "alex").is_err());
+        assert!(lock_profile(d.path(), "other").is_ok());
+    }
+
+    #[test]
+    fn move_file_works() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a.mp4");
+        std::fs::write(&a, b"data").unwrap();
+        let b = d.path().join("out").join("b.mp4");
+        std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+        move_file(&a, &b).unwrap();
+        assert!(!a.exists() && std::fs::read(&b).unwrap() == b"data");
+    }
+}
