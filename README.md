@@ -56,7 +56,7 @@ Other safeguards:
 
 ```powershell
 cargo test; cargo clippy --all-targets -- -D warnings
-.\package.ps1          # -> dist\TikTokDownloader (exe, config.toml, bin\ tools from PATH, licenses\)
+.\package.ps1          # -> ..\TikTokDownloader (exe, config.toml, bin\ tools from PATH, licenses\); -Dest <folder> to change
 ```
 
 Development tools: `winget install yt-dlp.yt-dlp Gyan.FFmpeg` plus Rust via rustup. The app icon (`assets\icon.ico`) is embedded at build time by `build.rs`, which needs `rc.exe` from the Windows SDK (installed with the MSVC build tools).
