@@ -39,7 +39,8 @@ pub fn utc_string(secs: i64) -> String {
     )
 }
 
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE profiles(
     id INTEGER PRIMARY KEY,
     provider_account_id TEXT,
@@ -110,7 +111,36 @@ CREATE TABLE jobs(
     next_retry_at INTEGER,
     UNIQUE(session_id, video_id)
 );
-"#];
+"#,
+    r#"
+CREATE TABLE search_cache(
+    query TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    results TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL
+);
+CREATE TABLE api_usage(
+    provider TEXT NOT NULL,
+    period TEXT NOT NULL,
+    requests INTEGER NOT NULL DEFAULT 0,
+    units REAL NOT NULL DEFAULT 0,
+    exhausted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(provider, period)
+);
+"#,
+];
+
+/// Calendar month ("YYYY-MM", UTC) that API usage is counted in.
+pub fn usage_period() -> String {
+    utc_string(now())[..7].to_string()
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Usage {
+    pub requests: i64,
+    pub units: f64,
+    pub exhausted: bool,
+}
 
 /// Video statuses that should be retried by "resume / retry failed".
 pub const RETRYABLE: &str = "('failed','cancelled','missing','queued','downloading','verifying')";
@@ -282,6 +312,75 @@ impl Db {
         self.conn.execute(
             "DELETE FROM search_history WHERE id NOT IN (SELECT id FROM search_history ORDER BY id DESC LIMIT ?1)",
             [keep],
+        )?;
+        Ok(())
+    }
+
+    /// A cached search no older than `max_age` seconds: (provider label, results JSON).
+    pub fn cache_get(&self, query: &str, max_age: i64) -> Result<Option<(String, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT provider, results FROM search_cache WHERE query=?1 AND fetched_at >= ?2",
+                params![query, now() - max_age],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn cache_put(&self, query: &str, provider: &str, results: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO search_cache(query, provider, results, fetched_at) VALUES(?1,?2,?3,?4)",
+            params![query, provider, results, now()],
+        )?;
+        self.conn.execute(
+            "DELETE FROM search_cache WHERE fetched_at < ?1",
+            [now() - 7 * 86_400],
+        )?;
+        Ok(())
+    }
+
+    pub fn usage(&self, provider: &str, period: &str) -> Result<Usage> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT requests, units, exhausted FROM api_usage WHERE provider=?1 AND period=?2",
+                params![provider, period],
+                |r| {
+                    Ok(Usage {
+                        requests: r.get(0)?,
+                        units: r.get(1)?,
+                        exhausted: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub fn add_usage(&self, provider: &str, period: &str, units: f64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO api_usage(provider, period, requests, units) VALUES(?1,?2,1,?3)
+             ON CONFLICT(provider, period) DO UPDATE SET requests=requests+1, units=units+?3",
+            params![provider, period, units],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_exhausted(&self, provider: &str, period: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO api_usage(provider, period, exhausted) VALUES(?1,?2,1)
+             ON CONFLICT(provider, period) DO UPDATE SET exhausted=1",
+            params![provider, period],
+        )?;
+        Ok(())
+    }
+
+    /// Lets the user re-enable a provider after it was marked used up (e.g. the plan renewed).
+    pub fn clear_exhausted(&self, provider: &str, period: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE api_usage SET exhausted=0 WHERE provider=?1 AND period=?2",
+            params![provider, period],
         )?;
         Ok(())
     }
@@ -525,6 +624,33 @@ fn video_row(r: &rusqlite::Row) -> rusqlite::Result<VideoRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_cache_expires_and_usage_counts() {
+        let db = Db::open_in_memory().unwrap();
+        db.cache_put("alex", "SearXNG", "[]").unwrap();
+        assert_eq!(db.cache_get("alex", 3600).unwrap().unwrap().0, "SearXNG");
+        db.conn
+            .execute(
+                "UPDATE search_cache SET fetched_at = fetched_at - 90000",
+                [],
+            )
+            .unwrap();
+        assert!(
+            db.cache_get("alex", 24 * 3600).unwrap().is_none(),
+            "older than 24h"
+        );
+        let p = usage_period();
+        assert_eq!(p.len(), 7);
+        db.add_usage("tavily", &p, 1.0).unwrap();
+        db.add_usage("tavily", &p, 1.0).unwrap();
+        db.mark_exhausted("tavily", &p).unwrap();
+        let u = db.usage("tavily", &p).unwrap();
+        assert_eq!((u.requests, u.units, u.exhausted), (2, 2.0, true));
+        db.clear_exhausted("tavily", &p).unwrap();
+        assert!(!db.usage("tavily", &p).unwrap().exhausted);
+        assert_eq!(db.usage("apify", &p).unwrap(), Usage::default());
+    }
 
     #[test]
     fn civil_date_math() {

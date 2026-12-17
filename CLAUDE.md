@@ -268,7 +268,7 @@ Search implementation requirements:
 - Offer exact username and URL fallback even when search is disabled or unavailable.
 - Mock the provider for tests; label mock data explicitly.
 
-A live search provider has not yet been selected. This is an implementation dependency, not a confirmed working TikTok search integration.
+Implemented as a free-only chain (Free-only mode is permanently on): SearXNG (primary, self-hosted), then Tavily's free plan, then Apify's Free plan with a TikTok user-search Actor. Tavily and Apify are used only after a live check confirms a free plan with no pay-as-you-go/billing, are capped below their free allowance by local monthly counters, and never run on debounced as-you-type searches. Results are cached for 24 hours in SQLite. None of the three has been tested against a live account yet.
 
 ## 8. Profile enumeration and video-only filtering
 
@@ -610,7 +610,7 @@ Exclude downloaded media, logs, staging files, local database files, secrets and
 
 ### Phase 2 — Search and selection
 
-- [x] Evaluate and select an authorized live search provider. (Brave Search API, `BRAVE_SEARCH_API_KEY`; not yet tested with a live key.)
+- [x] Evaluate and select an authorized live search provider. (Free-only chain: SearXNG, Tavily free, Apify Free; Brave removed. Tested with mock HTTP only, not live accounts.)
 - [x] Implement provider abstraction, response models and pagination.
 - [x] Implement partial username/display-name search and exact username fallback.
 - [x] Add keyboard-driven result navigation and multiple-profile selection.
@@ -671,7 +671,7 @@ Use unit tests for URL validation, classification, filenames and queue transitio
 
 ## 18. Known limitations and unresolved decisions
 
-- **Search provider:** No specific live provider, API credentials or service contract has been selected. Partial username/display-name search depends on this integration. Exact usernames and profile URLs remain supported independently.
+- **Search provider:** Free-only providers (SearXNG, Tavily free plan, Apify Free plan). Public SearXNG instances usually disable JSON output, so users need their own instance; Tavily/Apify need a free account key. Web-index results (SearXNG/Tavily) carry no follower counts. Exact usernames and profile URLs remain supported independently.
 - **TikTok extraction:** Website/API changes, availability, permissions, regional behavior and rate limits can prevent or truncate profile enumeration. Do not promise every historical post.
 - **Post classification:** yt-dlp metadata may not always distinguish original photo posts from video posts. Strict mode should skip unknown types rather than violate video-only requirements.
 - **Quality:** Only source formats actually available to the extractor can be downloaded. Original upload quality is not guaranteed.

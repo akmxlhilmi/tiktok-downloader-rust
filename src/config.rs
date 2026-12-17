@@ -102,25 +102,91 @@ impl Default for DownloadSection {
     }
 }
 
+/// Free-only search. Providers are tried in order: SearXNG, Tavily (free plan),
+/// Apify (Free plan). API keys live in Windows Credential Manager, not here.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct SearchSection {
-    /// "disabled" or "brave" (Brave Search API, key in BRAVE_SEARCH_API_KEY).
-    pub provider: String,
     pub page_size: u32,
     pub timeout_seconds: u64,
     pub max_retries: u32,
     pub recent_search_limit: u32,
+    /// Successful searches are reused for this long (hours).
+    pub cache_hours: u32,
+    /// Pause after typing before an automatic (SearXNG-only) search.
+    pub debounce_ms: u64,
+    pub searxng: SearxngSection,
+    pub tavily: TavilySection,
+    pub apify: ApifySection,
 }
 
 impl Default for SearchSection {
     fn default() -> Self {
         Self {
-            provider: "disabled".into(),
             page_size: 20,
             timeout_seconds: 15,
             max_retries: 3,
             recent_search_limit: 25,
+            cache_hours: 24,
+            debounce_ms: 800,
+            searxng: SearxngSection::default(),
+            tavily: TavilySection::default(),
+            apify: ApifySection::default(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct SearxngSection {
+    pub enabled: bool,
+    /// e.g. "http://localhost:8080"; the instance must allow `format=json`.
+    pub url: String,
+}
+
+/// Tavily free plan: 1,000 credits/month, 1 credit per search.
+pub const TAVILY_FREE_CREDITS: u32 = 1000;
+/// Apify Free plan: $5 of usage per month, then it pauses (no billing).
+pub const APIFY_FREE_USD: f64 = 5.0;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct TavilySection {
+    pub enabled: bool,
+    /// Local monthly cap in credits, at most the free allowance.
+    pub monthly_credit_cap: u32,
+}
+
+impl Default for TavilySection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            monthly_credit_cap: TAVILY_FREE_CREDITS,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct ApifySection {
+    pub enabled: bool,
+    /// Actor that searches TikTok users ("owner/name").
+    pub actor: String,
+    pub max_profiles: u32,
+    /// Hard cost cap per run (maxTotalChargeUsd).
+    pub max_run_usd: f64,
+    /// Local monthly cap in USD, at most the free allowance.
+    pub monthly_usd_cap: f64,
+}
+
+impl Default for ApifySection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            actor: "clockworks/tiktok-user-search-scraper".into(),
+            max_profiles: 10,
+            max_run_usd: 0.10,
+            monthly_usd_cap: APIFY_FREE_USD,
         }
     }
 }
@@ -191,8 +257,39 @@ impl Config {
         if !t.contains("%(id)s") || t.contains('/') || t.contains('\\') || t.contains("..") {
             bail!("download.filename_template must contain %(id)s and no path separators");
         }
-        if !["disabled", "brave"].contains(&self.search.provider.as_str()) {
-            bail!("search.provider must be \"disabled\" or \"brave\"");
+        let s = &self.search;
+        if s.searxng.enabled && !s.searxng.url.trim().is_empty() {
+            let u = url::Url::parse(s.searxng.url.trim())
+                .map_err(|e| anyhow::anyhow!("search.searxng.url is not a valid URL: {e}"))?;
+            if !matches!(u.scheme(), "http" | "https") {
+                bail!("search.searxng.url must start with http:// or https://");
+            }
+        }
+        if s.tavily.monthly_credit_cap > TAVILY_FREE_CREDITS {
+            bail!(
+                "search.tavily.monthly_credit_cap can't exceed the free {TAVILY_FREE_CREDITS} credits"
+            );
+        }
+        if !(0.0..=APIFY_FREE_USD).contains(&s.apify.monthly_usd_cap) {
+            bail!("search.apify.monthly_usd_cap must be between 0 and the free ${APIFY_FREE_USD}");
+        }
+        if !(0.01..=1.0).contains(&s.apify.max_run_usd) {
+            bail!("search.apify.max_run_usd must be between 0.01 and 1.00");
+        }
+        if !(1..=50).contains(&s.apify.max_profiles) {
+            bail!("search.apify.max_profiles must be between 1 and 50");
+        }
+        let a = s.apify.actor.trim();
+        if a.split('/').count() != 2
+            || a.split('/').any(|p| p.is_empty() || p.starts_with('.'))
+            || !a
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "/-_.".contains(c))
+        {
+            bail!("search.apify.actor must look like \"owner/actor-name\"");
+        }
+        if !(1..=168).contains(&s.cache_hours) || !(300..=5000).contains(&s.debounce_ms) {
+            bail!("search.cache_hours must be 1-168 and debounce_ms 300-5000");
         }
         if !(1..=20).contains(&self.search.page_size) {
             bail!("search.page_size must be between 1 and 20");
@@ -273,7 +370,19 @@ mod tests {
         let s = toml::to_string_pretty(&c).unwrap();
         let back: Config = toml::from_str(&s).unwrap();
         assert_eq!(back.download.max_concurrent_downloads, 3);
-        assert_eq!(back.search.provider, "disabled");
+        assert!(
+            !back.search.searxng.enabled
+                && !back.search.tavily.enabled
+                && !back.search.apify.enabled
+        );
+        assert_eq!(back.search.cache_hours, 24);
+    }
+
+    #[test]
+    fn old_brave_config_still_loads() {
+        let c: Config = toml::from_str("[search]\nprovider = \"brave\"\npage_size = 10\n").unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.search.page_size, 10);
     }
 
     #[test]
@@ -285,7 +394,17 @@ mod tests {
         c.download.filename_template = "../%(id)s.%(ext)s".into();
         assert!(c.validate().is_err());
         let mut c = Config::default();
-        c.search.provider = "fake".into();
+        c.search.tavily.monthly_credit_cap = TAVILY_FREE_CREDITS + 1;
+        assert!(c.validate().is_err(), "cap above the free tier");
+        let mut c = Config::default();
+        c.search.apify.monthly_usd_cap = 5.01;
+        assert!(c.validate().is_err(), "cap above the free tier");
+        let mut c = Config::default();
+        c.search.apify.actor = "../evil".into();
+        assert!(c.validate().is_err());
+        let mut c = Config::default();
+        c.search.searxng.enabled = true;
+        c.search.searxng.url = "ftp://x".into();
         assert!(c.validate().is_err());
     }
 
