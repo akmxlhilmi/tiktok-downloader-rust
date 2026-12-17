@@ -36,6 +36,9 @@ permanently on). Turn them on in Settings → Search. They're tried in this orde
 1. **SearXNG**: free and unlimited. Point it at your own instance (for example
    `docker run -p 8080:8080 searxng/searxng` with `json` added under `search.formats` in its
    `settings.yml`). Results come from web indexes, so follower counts show as `Unknown`.
+   If the URL is on this PC (`localhost`), the app starts Docker Desktop and the `searxng`
+   container through the Docker CLI when it opens, and stops them when it closes (Docker itself is
+   left running if other containers are using it).
 2. **Tavily** (free plan, 1,000 credits a month, no card): before every search the app reads
    Tavily's `/usage` and skips it unless the account is on the free Researcher plan with
    pay-as-you-go off and credits left. Codes 432/433 stop it for the month.
@@ -51,6 +54,8 @@ Other safeguards:
 - Keys are stored in Windows Credential Manager (or the `TAVILY_API_KEY` / `APIFY_TOKEN` environment
   variables), never in `config.toml`.
 - An exact `@username` or profile URL always works, even with every provider off.
+- Share links from the TikTok app (`vt.tiktok.com/…`, `vm.tiktok.com/…`) are opened (tiktok.com
+  redirects only, at most 5) and the profile they point to is added.
 
 ## Build and package
 

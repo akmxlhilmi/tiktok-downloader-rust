@@ -122,6 +122,8 @@ pub struct Gui {
     // Downloads
     add_input: String,
     add_error: Option<String>,
+    /// Share links being opened: (profiles found, errors).
+    resolving: Option<Receiver<(Vec<Profile>, Vec<String>)>>,
     queue: Vec<QueueItem>,
     running: Option<Running>,
     jobs: BTreeMap<String, JobView>,
@@ -155,6 +157,9 @@ pub struct Gui {
     quota_rx: Option<Receiver<(&'static str, Result<String, String>)>>,
     quota: BTreeMap<&'static str, Result<String, String>>,
     update_rx: Option<Receiver<Result<String, String>>>,
+    /// Local SearXNG in Docker: None = not managed, Some(None) = starting, Some(Some(r)) = done.
+    docker: Option<Option<Result<(), String>>>,
+    docker_rx: Option<Receiver<Result<(), String>>>,
     update_msg: Option<(bool, String)>,
 }
 
@@ -190,6 +195,7 @@ impl Gui {
             versions,
             add_input: String::new(),
             add_error: None,
+            resolving: None,
             queue: vec![],
             running: None,
             jobs: BTreeMap::new(),
@@ -218,9 +224,12 @@ impl Gui {
             quota_rx: None,
             quota: BTreeMap::new(),
             update_rx: None,
+            docker: None,
+            docker_rx: None,
             update_msg: None,
         };
         gui.load_queue();
+        gui.start_docker(&cc.egui_ctx);
         // Debug builds only: open on a given page for screenshots (TTD_PAGE=search|search-settings).
         #[cfg(debug_assertions)]
         if let Ok(p) = std::env::var("TTD_PAGE") {
@@ -567,6 +576,52 @@ impl Gui {
         self.searching = Some(rx);
     }
 
+    /// Starts Docker + the SearXNG container when SearXNG is on and runs on this PC.
+    /// shortcut: only checked at launch; turning SearXNG on in Settings needs an app restart.
+    fn start_docker(&mut self, ctx: &egui::Context) {
+        let Some(core) = &self.core else { return };
+        let s = &core.cfg.search.searxng;
+        if !s.enabled || !crate::docker::is_local(&s.url) {
+            return;
+        }
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(crate::docker::start().await);
+            ctx.request_repaint();
+        });
+        self.docker = Some(None);
+        self.docker_rx = Some(rx);
+    }
+
+    fn resolve_links(&mut self, ctx: &egui::Context, links: Vec<String>) {
+        if links.is_empty() || self.resolving.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let (mut ok, mut bad) = (vec![], vec![]);
+            for l in links {
+                match profile::resolve_short_link(&l).await {
+                    Ok(p) => ok.push(p),
+                    Err(e) => bad.push(format!("'{l}': {e}")),
+                }
+            }
+            let _ = tx.send((ok, bad));
+            ctx.request_repaint();
+        });
+        self.resolving = Some(rx);
+    }
+
+    fn poll_resolve(&mut self) {
+        let Some(rx) = &self.resolving else { return };
+        let Ok((ok, bad)) = rx.try_recv() else { return };
+        self.resolving = None;
+        self.add_profiles(ok);
+        self.add_error = (!bad.is_empty()).then(|| bad.join("\n"));
+    }
+
     fn poll_search(&mut self) {
         let Some(rx) = &self.searching else { return };
         let Ok(r) = rx.try_recv() else { return };
@@ -814,21 +869,27 @@ fn fmt_eta(secs: f64) -> String {
 }
 
 /// Parses one or more profile URLs / @usernames separated by spaces, commas or newlines.
-fn parse_many(input: &str) -> Result<Vec<Profile>, String> {
+/// Share links (vm./vt.tiktok.com) are returned separately, to be opened in the background.
+fn parse_many(input: &str) -> Result<(Vec<Profile>, Vec<String>), String> {
     let mut out = vec![];
+    let mut share = vec![];
     for part in input
         .split([',', ' ', '\n', '\r', '\t'])
         .filter(|s| !s.trim().is_empty())
     {
+        if profile::is_short_link(part) {
+            share.push(part.to_string());
+            continue;
+        }
         let p = profile::parse_input(part).map_err(|e| format!("'{part}': {e}"))?;
         if !out.contains(&p) {
             out.push(p);
         }
     }
-    if out.is_empty() {
+    if out.is_empty() && share.is_empty() {
         return Err("Enter a profile URL or @username.".into());
     }
-    Ok(out)
+    Ok((out, share))
 }
 
 // ======================= the app =======================
@@ -836,15 +897,23 @@ fn parse_many(input: &str) -> Result<Vec<Profile>, String> {
 impl eframe::App for Gui {
     /// Closing the window mid-download: cancel and wait for yt-dlp/ffmpeg to be
     /// killed, otherwise they would outlive the app (Windows doesn't kill children).
+    /// Also stops the local SearXNG/Docker the app started.
     fn on_exit(&mut self) {
-        let Some(run) = &self.running else { return };
-        let _ = run.cancel.send(true);
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-            match run.rx.recv_timeout(left) {
-                Ok(Event::BatchFinished { .. }) | Err(_) => break,
-                Ok(_) => {}
+        if let Some(run) = &self.running {
+            let _ = run.cancel.send(true);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                match run.rx.recv_timeout(left) {
+                    Ok(Event::BatchFinished { .. }) | Err(_) => break,
+                    Ok(_) => {}
+                }
             }
+        }
+        if self.docker.is_some() {
+            // The timeout must be created inside the runtime.
+            self.rt.block_on(async {
+                let _ = tokio::time::timeout(Duration::from_secs(40), crate::docker::stop()).await;
+            });
         }
     }
 
@@ -852,8 +921,20 @@ impl eframe::App for Gui {
         let ctx = ui.ctx().clone();
         self.drain_events();
         self.poll_search();
+        self.poll_resolve();
+        if let Some(rx) = &self.docker_rx
+            && let Ok(r) = rx.try_recv()
+        {
+            self.docker = Some(Some(r));
+            self.docker_rx = None;
+        }
         self.poll_update();
-        if self.running.is_some() || self.searching.is_some() || self.update_rx.is_some() {
+        if self.running.is_some()
+            || self.searching.is_some()
+            || self.update_rx.is_some()
+            || self.resolving.is_some()
+            || self.docker_rx.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
 
@@ -1142,8 +1223,35 @@ impl Gui {
             });
         }
 
+        if profile::is_short_link(&q) {
+            card().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("TikTok share link")
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        ui.label(
+                            RichText::new("Opened to find the profile, then added to the queue")
+                                .color(MUTED),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(self.resolving.is_none(), primary("＋  Add to queue"))
+                            .clicked()
+                        {
+                            self.resolve_links(ctx, vec![q.clone()]);
+                            self.page = Page::Downloads;
+                        }
+                    });
+                });
+            });
+        }
+
         // Debounced as-you-type search: SearXNG + cache only, never quota providers.
-        let typed_is_link = profile::parse_input(&q).is_ok();
+        let typed_is_link = q.contains("tiktok.com") || q.contains("://");
         if let Some(t) = self.last_edit {
             let wait = Duration::from_millis(s.debounce_ms);
             if q.chars().count() < 3 || typed_is_link || !s.searxng.enabled {
@@ -1187,6 +1295,22 @@ impl Gui {
                 ui.spinner();
                 ui.label("Searching free providers…");
             });
+        }
+        match &self.docker {
+            Some(None) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Starting local SearXNG (Docker)…");
+                });
+            }
+            Some(Some(Err(e))) => {
+                ui.label(
+                    RichText::new(format!("Local SearXNG: {e}"))
+                        .color(AMBER)
+                        .size(12.5),
+                );
+            }
+            _ => {}
         }
         for n in &self.search_notes {
             ui.label(RichText::new(n).color(AMBER).size(12.5));
@@ -1334,8 +1458,9 @@ impl Gui {
                 let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui.add(primary("＋ Add")).clicked() || enter {
                     match parse_many(&self.add_input) {
-                        Ok(ps) => {
+                        Ok((ps, share)) => {
                             self.add_profiles(ps);
+                            self.resolve_links(ctx, share);
                             self.add_input.clear();
                             self.add_error = None;
                         }
@@ -1343,6 +1468,12 @@ impl Gui {
                     }
                 }
             });
+            if self.resolving.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Opening share link…");
+                });
+            }
             if let Some(e) = &self.add_error {
                 ui.label(RichText::new(e).color(ACCENT));
             }
@@ -2408,7 +2539,10 @@ mod tests {
 
     #[test]
     fn parses_many_inputs() {
-        let ps = parse_many("@alex, https://www.tiktok.com/@bob?lang=en\n@alex").unwrap();
+        let (ps, share) =
+            parse_many("@alex, https://www.tiktok.com/@bob?lang=en\n@alex vt.tiktok.com/ZSx1/")
+                .unwrap();
+        assert_eq!(share, ["vt.tiktok.com/ZSx1/"]);
         let names: Vec<_> = ps.iter().map(|p| p.username.as_str()).collect();
         assert_eq!(names, ["alex", "bob"]);
         assert!(parse_many("   ").is_err());

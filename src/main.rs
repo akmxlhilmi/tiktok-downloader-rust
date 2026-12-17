@@ -2,6 +2,7 @@
 
 mod config;
 mod db;
+mod docker;
 mod download;
 mod gui;
 mod profile;
