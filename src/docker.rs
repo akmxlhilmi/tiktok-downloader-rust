@@ -52,6 +52,21 @@ async fn docker(args: &[&str], secs: u64) -> Result<String, String> {
     }
 }
 
+/// Makes Docker Desktop start in the tray instead of opening its window. Docker reads this
+/// at startup, so it only works while Docker is stopped. Best effort: Docker runs either way.
+fn start_in_tray(settings: &Path) -> std::io::Result<()> {
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(settings)?)?;
+    let Some(map) = v.as_object_mut() else {
+        return Ok(());
+    };
+    if map.insert("OpenUIOnStartupDisabled".into(), true.into()) == Some(true.into()) {
+        return Ok(());
+    }
+    let tmp = settings.with_extension("json.tiktok-downloader");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&v)?)?;
+    std::fs::rename(tmp, settings)
+}
+
 /// Starts Docker and the SearXNG container, whichever isn't running.
 pub async fn start() -> Result<(), String> {
     let _lock = lock().await;
@@ -60,6 +75,11 @@ pub async fn start() -> Result<(), String> {
         .is_err()
     {
         STARTED_DESKTOP.store(true, Ordering::Relaxed);
+        if let Some(dir) = std::env::var_os("APPDATA")
+            && let Err(e) = start_in_tray(&Path::new(&dir).join("Docker/settings-store.json"))
+        {
+            tracing::warn!("couldn't set Docker to start in the tray: {e}");
+        }
         docker(&["desktop", "start", "--timeout", "180"], 200)
             .await
             .map_err(|e| format!("couldn't start Docker: {e}"))?;
@@ -97,6 +117,22 @@ pub async fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_setting_keeps_the_other_settings() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("settings-store.json");
+        std::fs::write(&f, r#"{"AutoStart": false, "SettingsVersion": 46}"#).unwrap();
+        start_in_tray(&f).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"AutoStart": false, "SettingsVersion": 46, "OpenUIOnStartupDisabled": true})
+        );
+        std::fs::write(&f, "not json").unwrap();
+        assert!(start_in_tray(&f).is_err());
+        assert_eq!(std::fs::read(&f).unwrap(), b"not json");
+    }
 
     #[test]
     fn only_local_searxng_is_managed() {

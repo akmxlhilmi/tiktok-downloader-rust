@@ -17,6 +17,12 @@ Double-click `tiktok-downloader.exe`.
 - **Settings**: concurrency, videos-only, skip existing, retries, output folder, free search
   providers (with usage and remaining free quota), and updates for the app
   itself and yt-dlp.
+
+**Accounts that need a login** (for example with TikTok's audience controls): click **Log in to
+TikTok** in Settings → Download. You log in on TikTok's own page in a separate window; the app keeps
+only the resulting session cookies, in Windows Credential Manager, and gives yt-dlp a temporary copy
+per process. **Log out** removes them from this PC. Needs Microsoft's WebView2 (part of Windows 11).
+
 ## What it does
 
 1. Lists the profile with yt-dlp (all pages) and stores every post in `data\downloader.db`.
@@ -39,7 +45,8 @@ permanently on). Turn them on in Settings → Search. They're tried in this orde
    `settings.yml`). Results come from web indexes, so follower counts show as `Unknown`.
    If the URL is on this PC (`localhost`), the app starts Docker Desktop and the `searxng`
    container through the Docker CLI when it opens, and when it closes it stops only what it started
-   (Docker itself is left running if other containers are using it).
+   (Docker itself is left running if other containers are using it). Docker Desktop starts in the
+   tray: the app turns off Docker's "Open Docker Dashboard when Docker Desktop starts" setting.
 2. **Tavily** (free plan, 1,000 credits a month, no card): before every search the app reads
    Tavily's `/usage` and skips it unless the account is on the free Researcher plan with
    pay-as-you-go off and credits left. Codes 432/433 stop it for the month.

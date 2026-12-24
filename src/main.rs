@@ -5,6 +5,7 @@ mod db;
 mod docker;
 mod download;
 mod gui;
+mod login;
 mod profile;
 mod search;
 mod tools;
@@ -17,6 +18,16 @@ use download::App;
 use std::sync::{Arc, Mutex};
 
 fn main() -> eframe::Result {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == login::ARG)
+        && let Some(dir) = args.next()
+    {
+        if let Err(e) = login::run_window(dir.into()) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()

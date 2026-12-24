@@ -1,4 +1,4 @@
-﻿//! Batch orchestration: enumeration, reconciliation, the global worker pool,
+//! Batch orchestration: enumeration, reconciliation, the global worker pool,
 //! verification, safe commits and summaries.
 
 use crate::config::{Config, Paths};
@@ -957,7 +957,10 @@ async fn attempt_once(s: &Shared, v: &VideoRow) -> Result<Outcome, JobError> {
     let ex = ytdlp::extract(&s.app.tools, cfg, &v.post_url, &staging, &s.cancel).await?;
     match &ex.kind {
         PostKind::Video => {}
-        PostKind::NonVideo(reason) => return Err(JobError::new(ErrKind::NonVideo, reason.clone())),
+        PostKind::NonVideo(reason) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(JobError::new(ErrKind::NonVideo, reason.clone()));
+        }
         PostKind::Unknown(reason) => {
             if cfg.video_only && cfg.skip_unknown_post_types {
                 let _ = s.app.db(|d| {
@@ -974,7 +977,7 @@ async fn attempt_once(s: &Shared, v: &VideoRow) -> Result<Outcome, JobError> {
     }
     s.state(&v.post_id, "downloading");
     let mut last = Instant::now() - Duration::from_secs(1);
-    let file = ytdlp::download(&s.app.tools, cfg, &ex.info_path, &staging, &s.cancel, |p| {
+    let downloaded = ytdlp::download(&s.app.tools, cfg, &ex.info_path, &staging, &s.cancel, |p| {
         // Throttle UI updates to ~5 per second per job.
         if last.elapsed() >= Duration::from_millis(200) {
             last = Instant::now();
@@ -987,7 +990,10 @@ async fn attempt_once(s: &Shared, v: &VideoRow) -> Result<Outcome, JobError> {
             });
         }
     })
-    .await?;
+    .await;
+    // It can hold login cookies, and every attempt extracts fresh metadata anyway.
+    let _ = std::fs::remove_file(&ex.info_path);
+    let file = downloaded?;
 
     let _ = s.app.db(|d| {
         d.set_video_status(v.id, "verifying", None, None)?;
@@ -1108,7 +1114,7 @@ fn restricted_hint(err: &str) -> Option<&'static str> {
     if err.contains(NO_CHANNEL) {
         // A misspelled username gives the same error as a restricted account.
         Some(
-            "the username may be wrong, or the account is private or has embedding turned off. Check the spelling. If the account is public, paste a link to one of its videos instead.",
+            "the username may be wrong, or the account is private, only visible after logging in, or has embedding turned off. Check the spelling. If it needs a login, use the Log in to TikTok button. If it is public, paste a link to one of its videos instead.",
         )
     } else if err.contains("is private") || err.contains("either private") {
         Some("this account is private, so its videos can't be downloaded.")
