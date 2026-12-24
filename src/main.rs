@@ -22,7 +22,8 @@ fn main() -> eframe::Result {
     if args.next().is_some_and(|a| a == login::ARG)
         && let Some(dir) = args.next()
     {
-        if let Err(e) = login::run_window(dir.into()) {
+        let user = args.next().map(|u| u.to_string_lossy().into_owned());
+        if let Err(e) = login::run_window(dir.into(), user) {
             eprintln!("{e}");
             std::process::exit(1);
         }
@@ -59,6 +60,7 @@ async fn setup() -> Result<(App, (String, String, String))> {
     cfg.validate()?;
     let paths = Paths::new(&root, &cfg);
     paths.create_all()?;
+    remove_login_leftovers(&paths.staging);
     init_logging(&paths, &cfg)?;
 
     let tools = tools::Tools::locate(&root, &cfg)?;
@@ -82,6 +84,20 @@ async fn setup() -> Result<(App, (String, String, String))> {
         events: None,
     };
     Ok((app, versions))
+}
+
+/// Copies of the TikTok login that a crash or kill left behind.
+fn remove_login_leftovers(staging: &std::path::Path) {
+    let list = |d: &std::path::Path| std::fs::read_dir(d).into_iter().flatten().flatten();
+    for f in list(&std::env::temp_dir()) {
+        let name = f.file_name().to_string_lossy().into_owned();
+        if name.starts_with("tiktok-downloader-login-") && name.ends_with(".txt") {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+    for post in list(staging).flat_map(|user| list(&user.path())) {
+        let _ = std::fs::remove_file(post.path().join("info.json"));
+    }
 }
 
 fn init_logging(paths: &Paths, cfg: &Config) -> Result<()> {

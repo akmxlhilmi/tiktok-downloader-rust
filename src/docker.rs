@@ -14,11 +14,11 @@ static STARTED_DESKTOP: AtomicBool = AtomicBool::new(false);
 static STARTED_CONTAINER: AtomicBool = AtomicBool::new(false);
 
 /// Held while starting or stopping, so an app reopened right after closing doesn't start
-/// SearXNG while the old one is still stopping it. Windows releases it if the app dies.
+/// SearXNG while the old one is still stopping it. Waits longer than a slow Docker start takes. Windows releases it if the app dies.
 async fn lock() -> Option<std::fs::File> {
     let path = std::env::temp_dir().join("tiktok-downloader-docker.lock");
     let f = std::fs::File::create(path).ok()?;
-    for _ in 0..120 {
+    for _ in 0..600 {
         if f.try_lock().is_ok() {
             return Some(f);
         }

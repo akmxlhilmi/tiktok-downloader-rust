@@ -21,13 +21,13 @@ Double-click `tiktok-downloader.exe`.
 **Accounts that need a login** (for example with TikTok's audience controls): click **Log in to
 TikTok** in Settings → Download. You log in on TikTok's own page in a separate window; the app keeps
 only the resulting session cookies, in Windows Credential Manager, and gives yt-dlp a temporary copy
-per process. **Log out** removes them from this PC. Needs Microsoft's WebView2 (part of Windows 11).
+per process. The hidden window that looks up an account uses the login too. **Log out** removes them from this PC. Needs Microsoft's WebView2 (part of Windows 11).
 
 ## What it does
 
 1. Lists the profile with yt-dlp (all pages) and stores every post in `data\downloader.db`.
 2. Skips photo posts (recognized from photo-mode metadata or "No video formats found"), live
-   streams, audio-only posts and, in strict mode, posts whose type is unknown.
+   streams, posts TikTok gives only the sound for (some videos play only in its phone app) and, in strict mode, posts whose type is unknown.
 3. Reconciles with the database and existing files: valid files are skipped, missing ones are
    downloaded again. Posts skipped earlier as unavailable or non-video are checked again.
 4. Downloads with a global pool of workers (`bv*+ba/b/bv`, sorted by `res,fps,br`), checks each
@@ -57,15 +57,17 @@ permanently on). Turn them on in Settings → Search. They're tried in this orde
 Other safeguards:
 - Local monthly counters cap each provider at or below its free allowance.
 - Searches are cached for 24 hours in `data\downloader.db`.
-- Search-while-typing (debounced) only uses SearXNG and the cache. Tavily and Apify run only when
+- An exact username is checked with TikTok itself and listed first. While you type, only that check
+  and the cache are used; press Search to look for similar names. Tavily and Apify run only when
   you press Search.
 - Keys are stored in Windows Credential Manager (or the `TAVILY_API_KEY` / `APIFY_TOKEN` environment
   variables), never in `config.toml`.
 - An exact `@username` or profile URL always works, even with every provider off.
 - Share links from the TikTok app (`vt.tiktok.com/…`, `vm.tiktok.com/…`) are opened (tiktok.com
   redirects only, at most 5) and the profile they point to is added.
-- A video link adds its creator. If TikTok won't list an account that has embedding turned off, the
-  video link also lets yt-dlp list it by channel id. Private accounts stay unavailable.
+- A video link adds its creator. If yt-dlp can't list an account (for example one with embedding
+  turned off), the app opens its profile page in a hidden browser window to find its channel id.
+  Private accounts stay unavailable.
 
 ## Build and package
 

@@ -268,7 +268,7 @@ Search implementation requirements:
 - Offer exact username and URL fallback even when search is disabled or unavailable.
 - Mock the provider for tests; label mock data explicitly.
 
-Implemented as a free-only chain (Free-only mode is permanently on): SearXNG (primary, self-hosted), then Tavily's free plan, then Apify's Free plan with a TikTok user-search Actor. Tavily and Apify are used only after a live check confirms a free plan with no pay-as-you-go/billing, are capped below their free allowance by local monthly counters, and never run on debounced as-you-type searches. Results are cached for 24 hours in SQLite. None of the three has been tested against a live account yet.
+Implemented as a free-only chain (Free-only mode is permanently on): SearXNG (primary, self-hosted), then Tavily's free plan, then Apify's Free plan with a TikTok user-search Actor. Tavily and Apify are used only after a live check confirms a free plan with no pay-as-you-go/billing, are capped below their free allowance by local monthly counters, and no web provider runs on debounced as-you-type searches (only the cache and an exact-username check through TikTok's public oEmbed endpoint). Results are cached for 24 hours in SQLite. None of the three has been tested against a live account yet.
 
 ## 8. Profile enumeration and video-only filtering
 

@@ -243,7 +243,11 @@ fn install_exe(exe: &Path, bytes: &[u8], sha256: &str) -> Result<()> {
         bail!("the download doesn't match the release checksum; nothing was changed");
     }
     let new = exe.with_extension("new.exe");
-    let old = exe.with_extension("old.exe");
+    let mut old = exe.with_extension("old.exe");
+    // A copy still running from before the last update keeps its backup locked.
+    if old.exists() && std::fs::remove_file(&old).is_err() {
+        old = exe.with_extension(format!("{}.old.exe", std::process::id()));
+    }
     std::fs::write(&new, bytes)
         .with_context(|| format!("writing {} (folder not writable?)", new.display()))?;
     std::fs::rename(exe, &old).context("backing up the current app (is a second copy open?)")?;

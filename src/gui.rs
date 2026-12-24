@@ -137,6 +137,8 @@ pub struct Gui {
     seen: HashSet<String>,
     searching: Option<Receiver<search::ChainResult>>,
     searched_query: String,
+    /// The last search also asked the web, not only for the exact username.
+    searched_web: bool,
     search_source: Option<String>,
     search_notes: Vec<String>,
     /// When the query was last edited, for the debounced auto-search.
@@ -208,6 +210,7 @@ impl Gui {
             seen: HashSet::new(),
             searching: None,
             searched_query: String::new(),
+            searched_web: false,
             search_source: None,
             search_notes: vec![],
             last_edit: None,
@@ -543,15 +546,23 @@ impl Gui {
     // ---------- search ----------
 
     /// `explicit` = Search button / Enter (may use quota providers);
-    /// otherwise a debounced as-you-type search that only uses SearXNG and the cache.
+    /// otherwise a debounced as-you-type search that only checks the exact username and the cache.
     fn run_search(&mut self, ctx: &egui::Context, more: bool, explicit: bool) {
         let Some(core) = &self.core else { return };
-        let q = self.query.trim().to_string();
-        if q.is_empty() || self.searching.is_some() {
+        let q = if more {
+            self.searched_query.clone()
+        } else {
+            self.query.trim().to_string()
+        };
+        // Search and Enter replace a running as-you-type check.
+        if q.is_empty() || (self.searching.is_some() && (!explicit || more || self.searched_web)) {
             return;
         }
-        self.last_edit = None;
+        if !more {
+            self.last_edit = None;
+        }
         self.searched_query = q.clone();
+        self.searched_web = explicit;
         if !more {
             self.results.clear();
             self.checked.clear();
@@ -572,8 +583,20 @@ impl Gui {
         let ready = self.avatars_ready.clone();
         self.rt.spawn(async move {
             let (providers, mut notes) = search::providers_from_config(&cfg);
-            let mut r =
-                search::search_chain(&providers, &db, &cfg, &q, cursor.as_deref(), explicit).await;
+            let (mut r, exact) = tokio::join!(
+                search::search_chain(&providers, &db, &cfg, &q, cursor.as_deref(), explicit),
+                async {
+                    if more {
+                        None
+                    } else {
+                        search::exact_profile(&q).await
+                    }
+                }
+            );
+            if let Some(p) = exact {
+                r.page.profiles.push(p); // ranked first later, keeping any stats already found
+                r.source.get_or_insert("TikTok".into());
+            }
             notes.append(&mut r.notes);
             r.notes = notes;
             let avatars: Vec<(String, String)> = r
@@ -642,8 +665,8 @@ impl Gui {
         let page = search::rank_and_dedupe(r.page, &self.searched_query, &mut self.seen);
         self.checked.extend(page.profiles.iter().map(|_| false));
         self.results.extend(page.profiles);
-        self.cursor = page.next_cursor;
         if r.source.is_some() {
+            self.cursor = page.next_cursor;
             self.search_source = r.source;
         }
         self.search_notes = r.notes;
@@ -925,7 +948,7 @@ impl eframe::App for Gui {
         if self.docker.is_some() {
             // The timeout must be created inside the runtime.
             self.rt.block_on(async {
-                let _ = tokio::time::timeout(Duration::from_secs(120), crate::docker::stop()).await;
+                let _ = tokio::time::timeout(Duration::from_secs(420), crate::docker::stop()).await;
             });
         }
     }
@@ -1036,10 +1059,16 @@ impl Gui {
         }
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             ui.label(
-                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                RichText::new(format!("App version {}", env!("CARGO_PKG_VERSION")))
                     .color(MUTED)
                     .size(12.0),
             );
+            let ctx = ui.ctx().clone();
+            let ready = self.update_rx.is_none() && self.running.is_none();
+            if ui.add_enabled(ready, secondary("Update app")).clicked() {
+                self.start_update(&ctx, tools::update_app());
+            }
+            self.login_row(ui, &ctx); // also shows the update result
         });
     }
 
@@ -1189,6 +1218,7 @@ impl Gui {
         let s = &core.cfg.search;
         let any_provider = s.searxng.enabled || s.tavily.enabled || s.apify.enabled;
         let busy = self.searching.is_some();
+        let web_busy = busy && self.searched_web;
         ui.horizontal(|ui| {
             let te = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
@@ -1201,10 +1231,10 @@ impl Gui {
             }
             let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if (ui
-                .add_enabled(!busy && any_provider, primary("Search"))
+                .add_enabled(!web_busy && any_provider, primary("Search"))
                 .clicked()
                 || enter)
-                && !busy
+                && !web_busy
                 && any_provider
             {
                 self.run_search(ctx, false, true);
@@ -1226,7 +1256,7 @@ impl Gui {
                                 .strong()
                                 .color(Color32::WHITE),
                         );
-                        ui.label(RichText::new("Exact username, no search needed").color(MUTED));
+                        ui.label(RichText::new("Use exactly this username").color(MUTED));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
@@ -1275,7 +1305,7 @@ impl Gui {
             });
         }
 
-        // Debounced as-you-type search: SearXNG + cache only, never quota providers.
+        // Debounced as-you-type search: the exact username and the cache only.
         let typed_is_link = q.contains("tiktok.com") || q.contains("://");
         if let Some(t) = self.last_edit {
             let wait = Duration::from_millis(s.debounce_ms);
@@ -1308,7 +1338,7 @@ impl Gui {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Recent:").color(MUTED));
                 for r in recent {
-                    if ui.small_button(&r).clicked() && !busy {
+                    if ui.small_button(&r).clicked() && !web_busy {
                         self.query = r;
                         self.run_search(ctx, false, true);
                     }
@@ -1344,12 +1374,17 @@ impl Gui {
             if !busy && !self.searched_query.is_empty() && self.search_source.is_none() {
                 ui.label(
                     RichText::new(format!(
-                        "No TikTok profiles found for \"{}\".{}",
-                        self.searched_query,
-                        if exact.is_some() {
-                            " The exact username above still works."
+                        "{} \"{}\".{}",
+                        if self.searched_web {
+                            "No results for"
                         } else {
+                            "Couldn't confirm an account named exactly"
+                        },
+                        self.searched_query,
+                        if self.searched_web {
                             ""
+                        } else {
+                            " Press Search to look for similar names."
                         }
                     ))
                     .color(MUTED),
@@ -1359,7 +1394,7 @@ impl Gui {
         }
         ui.label(
             RichText::new(format!(
-                "Found {} users  ·  from {}  ·  stats show \"Unknown\" when the source doesn't provide them",
+                "{} accounts found  ·  from {}  ·  some may be other people, so check the @username",
                 self.results.len(),
                 self.search_source.as_deref().unwrap_or("search")
             ))
@@ -1778,9 +1813,7 @@ impl Gui {
             let n = f.folders.len();
             let mut sub = format!("Processed {n} profile(s).");
             if f.incomplete {
-                sub.push_str(
-                    " Some profiles could not be listed completely; run them again later.",
-                );
+                sub.push_str(" TikTok did not show all posts. Download again later.");
             }
             if f.cancelled {
                 sub.push_str(" Partial downloads were kept and will resume next time.");
@@ -1835,6 +1868,15 @@ impl Gui {
                 ))
                 .color(MUTED),
             );
+            if t.nonvideo > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "{} posts were skipped because TikTok gave no video for them: photo posts, or videos that only play in TikTok's phone app.",
+                        t.nonvideo
+                    ))
+                    .color(AMBER),
+                );
+            }
         });
         ui.add_space(14.0);
         let folders = f.folders.clone();
@@ -2367,7 +2409,7 @@ impl Gui {
             Self::setting_row(
                 ui,
                 "Search While Typing (ms)",
-                "Pause before an automatic search; uses SearXNG only, never quota providers",
+                "Pause before an automatic search; only checks the exact username and saved results",
                 |ui| {
                     ui.add(egui::DragValue::new(&mut s.debounce_ms).range(300..=5000));
                 },
