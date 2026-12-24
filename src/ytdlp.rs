@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -155,6 +156,40 @@ fn error_summary(stderr_tail: &[String]) -> String {
     }
 }
 
+/// A private copy of the login for one yt-dlp process, deleted afterwards: yt-dlp rewrites its
+/// cookie file on exit, so parallel jobs must not share one.
+struct Login(PathBuf);
+
+impl Drop for Login {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Adds the login, if one is set. Keep the result alive until the process has ended.
+fn add_login(
+    cmd: &mut tokio::process::Command,
+    cookies: Option<String>,
+) -> Result<Option<Login>, JobError> {
+    let Some(text) = cookies else {
+        return Ok(None);
+    };
+    static N: AtomicU64 = AtomicU64::new(0);
+    let login = Login(std::env::temp_dir().join(format!(
+        "tiktok-downloader-login-{}-{}.txt",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )));
+    std::fs::write(&login.0, text).map_err(|e| {
+        JobError::new(
+            ErrKind::Terminal,
+            format!("can't pass on the TikTok login: {e}"),
+        )
+    })?;
+    cmd.arg("--cookies").arg(&login.0);
+    Ok(Some(login))
+}
+
 struct RunOut {
     success: bool,
     stderr_tail: Vec<String>,
@@ -250,6 +285,7 @@ pub async fn enumerate(
     if let Some(n) = limit {
         cmd.args(["--playlist-end", &n.to_string()]);
     }
+    let _login = add_login(&mut cmd, crate::login::cookie_file())?;
     cmd.args(["--", profile_url]);
     let out = run(cmd, cancel, |line, is_err| {
         if !is_err && line.starts_with('{') {
@@ -290,6 +326,7 @@ pub async fn channel_id(
     cancel: &Cancel,
 ) -> Result<String, JobError> {
     let mut cmd = command(&tools.yt_dlp);
+    let _login = add_login(&mut cmd, crate::login::cookie_file())?;
     cmd.args(["--ignore-config", "--no-warnings", "--no-playlist"])
         .args(["--print", "%(uploader)s %(channel_id)s", "--", video_url]);
     let mut line = String::new();
@@ -379,6 +416,7 @@ pub async fn extract(
     cancel: &Cancel,
 ) -> Result<Extracted, JobError> {
     let mut cmd = command(&tools.yt_dlp);
+    let _login = add_login(&mut cmd, crate::login::cookie_file())?;
     cmd.args([
         "--ignore-config",
         "--no-playlist",
@@ -588,6 +626,17 @@ mod tests {
             parse_flat_entry(&by_channel, "bob"),
             FlatEntry::Foreign(_)
         ));
+    }
+
+    #[test]
+    fn login_copy_is_deleted_after_use() {
+        let mut cmd = command(Path::new("y"));
+        assert!(add_login(&mut cmd, None).unwrap().is_none());
+        let login = add_login(&mut cmd, Some("x".into())).unwrap().unwrap();
+        let copy = login.0.clone();
+        assert!(copy.exists());
+        drop(login);
+        assert!(!copy.exists());
     }
 
     #[test]

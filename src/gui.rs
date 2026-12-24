@@ -1765,6 +1765,7 @@ impl Gui {
         } else {
             ("✔", GREEN, "Download Completed")
         };
+        let mut needs_login = false;
         ui.add_space(20.0);
         ui.vertical_centered(|ui| {
             ui.label(RichText::new(icon).size(48.0).color(color));
@@ -1788,9 +1789,14 @@ impl Gui {
             for q in self.queue.iter().filter(|q| q.selected) {
                 if let Some(e) = &q.error {
                     ui.label(RichText::new(format!("@{}: {e}", q.profile.username)).color(ACCENT));
+                    needs_login |= e.contains("Log in to TikTok");
                 }
             }
         });
+        if needs_login {
+            self.login_row(ui, &ui.ctx().clone());
+        }
+        let Some(f) = &self.finished else { return };
         ui.add_space(18.0);
         let t = &f.totals;
         let tiles = [
@@ -2005,7 +2011,7 @@ impl Gui {
                 ui.vertical(|ui| {
                     match self.settings_tab {
                         SettingsTab::General => self.settings_general(ui),
-                        SettingsTab::Download => self.settings_download(ui),
+                        SettingsTab::Download => self.settings_download(ui, ctx),
                         SettingsTab::Output => self.settings_output(ui),
                         SettingsTab::Search => self.settings_search(ui, ctx),
                         SettingsTab::Updater => self.settings_updater(ui, ctx),
@@ -2021,10 +2027,10 @@ impl Gui {
                                 self.edit = (*core.cfg).clone();
                                 self.settings_msg = None;
                             }
-                            if let Some((ok, m)) = &self.settings_msg {
-                                ui.label(RichText::new(m).color(if *ok { GREEN } else { ACCENT }));
-                            }
                         });
+                        if let Some((ok, m)) = &self.settings_msg {
+                            ui.label(RichText::new(m).color(if *ok { GREEN } else { ACCENT }));
+                        }
                     }
                 });
             });
@@ -2095,7 +2101,27 @@ impl Gui {
         );
     }
 
-    fn settings_download(&mut self, ui: &mut egui::Ui) {
+    fn login_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let ready = self.update_rx.is_none() && self.running.is_none();
+        ui.horizontal(|ui| {
+            if !crate::login::saved() {
+                if ui.add_enabled(ready, primary("Log in to TikTok")).clicked() {
+                    self.start_update(ctx, crate::login::log_in());
+                }
+            } else {
+                ui.label(RichText::new("✔ Logged in").color(GREEN));
+                if ui.add_enabled(ready, secondary("Log out")).clicked() {
+                    self.update_msg = Some(match crate::login::log_out() {
+                        Ok(()) => (true, "Login removed from this PC.".into()),
+                        Err(e) => (false, format!("Could not remove the login: {e}")),
+                    });
+                }
+            }
+        });
+        self.update_status(ui);
+    }
+
+    fn settings_download(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.label(RichText::new("Download").size(17.0).strong());
         let d = &mut self.edit.download;
         Self::setting_row(
@@ -2152,6 +2178,10 @@ impl Gui {
                 toggle(ui, &mut d.resume);
             },
         );
+        ui.add_space(8.0);
+        ui.label(RichText::new("TikTok Login (optional)").color(Color32::WHITE));
+        ui.label(RichText::new("For accounts TikTok only shows after logging in. You log in on TikTok's own page; the app never sees your password. The login is kept in Windows Credential Manager on this PC and used for all downloads. Heavy downloading could get your TikTok account limited.").color(MUTED));
+        self.login_row(ui, ctx);
     }
 
     fn settings_output(&mut self, ui: &mut egui::Ui) {
@@ -2487,7 +2517,7 @@ impl Gui {
         if self.update_rx.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Updating…");
+                ui.label("Working…");
             });
         }
         if let Some((ok, m)) = &self.update_msg {
