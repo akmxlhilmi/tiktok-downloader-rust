@@ -15,7 +15,8 @@ Double-click `tiktok-downloader.exe`.
 - **Search**: find accounts by name (needs a search provider, below), tick them, add to the queue.
 - **History**: past sessions; **Resume / retry** re-runs failed, cancelled and interrupted videos.
 - **Settings**: concurrency, videos-only, skip existing, retries, output folder, free search
-  providers (with usage and remaining free quota), and yt-dlp update (with automatic rollback).
+  providers (with usage and remaining free quota), and updates for the app
+  itself and yt-dlp.
 ## What it does
 
 1. Lists the profile with yt-dlp (all pages) and stores every post in `data\downloader.db`.
@@ -62,7 +63,12 @@ Other safeguards:
 ```powershell
 cargo test; cargo clippy --all-targets -- -D warnings
 .\package.ps1          # -> ..\TikTokDownloader (exe, config.toml, bin\ tools from PATH, licenses\); -Dest <folder> to change
+.\release.ps1          # publishes the Cargo.toml version as a GitHub release (needs gh, signed in)
 ```
+
+**Settings → Updater → Update app** installs the latest GitHub release: it checks the download's
+SHA-256, keeps the previous exe as `tiktok-downloader.old.exe`, and takes effect when you reopen the
+app. To ship a new version, raise `version` in `Cargo.toml`, commit, push, then run `release.ps1`.
 
 Development tools: `winget install yt-dlp.yt-dlp Gyan.FFmpeg` plus Rust via rustup. The app icon (`assets\icon.ico`) is embedded at build time by `build.rs`, which needs `rc.exe` from the Windows SDK (installed with the MSVC build tools).
 Check `licenses\THIRD-PARTY.txt` before you redistribute the bundled FFmpeg build.

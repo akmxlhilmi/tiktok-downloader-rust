@@ -230,7 +230,7 @@ impl Gui {
         };
         gui.load_queue();
         gui.start_docker(&cc.egui_ctx);
-        // Debug builds only: open on a given page for screenshots (TTD_PAGE=search|search-settings).
+        // Debug builds only: open on a given page for screenshots (TTD_PAGE=search|search-settings|updater).
         #[cfg(debug_assertions)]
         if let Ok(p) = std::env::var("TTD_PAGE") {
             match p.as_str() {
@@ -238,6 +238,10 @@ impl Gui {
                 "search-settings" => {
                     gui.page = Page::Settings;
                     gui.settings_tab = SettingsTab::Search;
+                }
+                "updater" => {
+                    gui.page = Page::Settings;
+                    gui.settings_tab = SettingsTab::Updater;
                 }
                 _ => {}
             }
@@ -2408,36 +2412,48 @@ impl Gui {
         });
     }
 
+    fn start_update(
+        &mut self,
+        ctx: &egui::Context,
+        job: impl Future<Output = anyhow::Result<String>> + Send + 'static,
+    ) {
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        self.rt.spawn(async move {
+            let _ = tx.send(job.await.map_err(|e| format!("{e:#}")));
+            ctx.request_repaint();
+        });
+        self.update_rx = Some(rx);
+        self.update_msg = None;
+    }
+
     fn settings_updater(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.label(RichText::new("Updater").size(17.0).strong());
+        let busy = self.update_rx.is_some();
+        let ready = !busy && self.running.is_none();
+        ui.label(format!("TikTok Downloader: {}", env!("CARGO_PKG_VERSION")));
+        ui.label(RichText::new("Gets the newest version of this app from GitHub. Your videos, history and settings are kept.").color(MUTED));
+        ui.add_space(6.0);
+        if ui.add_enabled(ready, primary("↻  Update app")).clicked() {
+            self.start_update(ctx, tools::update_app());
+        }
+        ui.add_space(6.0);
+        ui.separator();
         ui.label(format!("yt-dlp: {}", self.versions.0));
         ui.label(RichText::new("TikTok changes often. If downloads start failing, update yt-dlp. The previous version is restored automatically if the update fails.").color(MUTED));
         ui.add_space(6.0);
-        let busy = self.update_rx.is_some();
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!busy && self.running.is_none(), primary("↻  Update yt-dlp"))
-                .clicked()
-                && let Some(core) = &self.core
-            {
-                let tools = core.tools.clone();
-                let (tx, rx) = channel();
-                let ctx = ctx.clone();
-                self.rt.spawn(async move {
-                    let r = tools::update_yt_dlp(&tools)
-                        .await
-                        .map_err(|e| format!("{e:#}"));
-                    let _ = tx.send(r);
-                    ctx.request_repaint();
-                });
-                self.update_rx = Some(rx);
-                self.update_msg = None;
-            }
-            if busy {
+        if ui.add_enabled(ready, primary("↻  Update yt-dlp")).clicked()
+            && let Some(core) = &self.core
+        {
+            let tools = core.tools.clone();
+            self.start_update(ctx, async move { tools::update_yt_dlp(&tools).await });
+        }
+        if busy {
+            ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Updating…");
-            }
-        });
+            });
+        }
         if self.running.is_some() {
             ui.label(
                 RichText::new("Updates are available when no downloads are running.").color(MUTED),
