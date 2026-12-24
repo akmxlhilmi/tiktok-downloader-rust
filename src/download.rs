@@ -567,16 +567,24 @@ async fn discover(
         &mut on_entry,
     )
     .await;
-    if let Some(video) = &profile.video_url
-        && matches!(&r, Ok(o) if o.error.as_deref().is_some_and(|e| e.contains(NO_CHANNEL)))
-    {
-        app.log("[INFO] Trying the account's channel id from the video link...");
-        r = match ytdlp::channel_id(&app.tools, video, user, cancel).await {
+    if matches!(&r, Ok(o) if o.error.as_deref().is_some_and(|e| e.contains(NO_CHANNEL))) {
+        app.log("[INFO] Looking the account up on TikTok's website...");
+        let mut id = crate::login::channel_id(user, cancel).await;
+        if let (Err(e), Some(video)) = (&id, &profile.video_url)
+            && e.kind != ErrKind::Cancelled
+        {
+            id = ytdlp::channel_id(&app.tools, video, user, cancel).await;
+        }
+        r = match id {
             Ok(id) => {
                 let url = format!("tiktokuser:{id}");
                 ytdlp::enumerate(&app.tools, &url, user, opts.limit, cancel, &mut on_entry).await
             }
-            Err(e) => Err(e),
+            Err(e) if e.kind == ErrKind::Cancelled => Err(e),
+            Err(e) => {
+                tracing::warn!(profile = %user, "account lookup: {}", e.msg);
+                r // its error explains more
+            }
         };
     }
     if foreign > 0 {
@@ -585,6 +593,11 @@ async fn discover(
         ));
     }
     match r {
+        Ok(o) if cands.is_empty() && foreign > 0 && o.error.is_none() => Ok((
+            cands,
+            false,
+            Some("TikTok listed no posts under this username".into()),
+        )),
         Ok(o) => Ok((cands, o.complete, o.error)),
         Err(e) if e.kind == ErrKind::Cancelled => Ok((cands, false, Some("cancelled".into()))),
         Err(e) => Ok((cands, false, Some(e.msg))),
@@ -845,7 +858,7 @@ async fn job(s: Arc<Shared>, v: VideoRow) -> Outcome {
     s.app.emit(Event::JobDone {
         username: s.profile.username.clone(),
         post_id: v.post_id.clone(),
-        ok: matches!(outcome, Outcome::Verified(_)),
+        ok: !matches!(outcome, Outcome::Failed),
         bytes: if let Outcome::Verified(b) = outcome {
             b
         } else {
@@ -1114,10 +1127,12 @@ fn restricted_hint(err: &str) -> Option<&'static str> {
     if err.contains(NO_CHANNEL) {
         // A misspelled username gives the same error as a restricted account.
         Some(
-            "the username may be wrong, or the account is private, only visible after logging in, or has embedding turned off. Check the spelling. If it needs a login, use the Log in to TikTok button. If it is public, paste a link to one of its videos instead.",
+            "TikTok didn't show this profile. The username may be wrong: check the spelling. If the profile only shows after logging in, press Log in to TikTok (bottom left) and try again.",
         )
     } else if err.contains("is private") || err.contains("either private") {
-        Some("this account is private, so its videos can't be downloaded.")
+        Some(
+            "TikTok isn't showing its videos: the account is private, or only some logged-in users may see it. Press Log in to TikTok (bottom left) and use an account that can see them.",
+        )
     } else {
         None
     }
@@ -1153,6 +1168,9 @@ mod tests {
         let hint = restricted_hint("ERROR: [tiktok:user] x: Unable to extract secondary user ID.");
         assert!(hint.unwrap().contains("username may be wrong"));
         assert!(restricted_hint("ERROR: This user's account is private. Log in").is_some());
+        // The finished page shows the login button for errors with these words.
+        let hint = restricted_hint("ERROR: [tiktok:user] x: This account is either private or ...");
+        assert!(hint.unwrap().contains("Log in to TikTok"));
         assert!(restricted_hint("ERROR: [tiktok:user] private_alex: Timed out").is_none());
     }
 

@@ -213,7 +213,19 @@ pub fn parse_searxng(v: &Value, page: u32) -> Result<SearchPage, SearchError> {
         .get("results")
         .and_then(Value::as_array)
         .ok_or_else(|| SearchError::Parse("missing 'results'".into()))?;
+    let blocked: Vec<_> = v["unresponsive_engines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some(format!("{}: {}", e[0].as_str()?, e[1].as_str()?)))
+        .collect();
     let profiles = profiles_from_web_results(results);
+    if profiles.is_empty() && !blocked.is_empty() {
+        return Err(SearchError::Forbidden(format!(
+            "the search engines are refusing requests right now ({}). Try again later",
+            blocked.join(", ")
+        )));
+    }
     Ok(SearchPage {
         next_cursor: (!results.is_empty() && page < 3).then(|| (page + 1).to_string()),
         profiles,
@@ -243,6 +255,8 @@ impl ProfileSearchProvider for SearxngProvider {
                 .query(&[
                     ("q", q.as_str()),
                     ("format", "json"),
+                    // Several, because each one blocks SearXNG now and then.
+                    ("engines", "yahoo,duckduckgo,google cse,brave"),
                     ("pageno", &page.to_string()),
                 ])
                 .send()
@@ -717,9 +731,33 @@ pub fn cache_key(query: &str) -> String {
         .to_lowercase()
 }
 
+/// Asks TikTok's public embed service whether exactly this username exists.
+pub async fn exact_profile(query: &str) -> Option<ProfileSummary> {
+    let p = crate::profile::from_username(query.trim().trim_start_matches('@')).ok()?;
+    let resp = http(Duration::from_secs(8))
+        .get("https://www.tiktok.com/oembed")
+        .query(&[("url", &p.canonical_url)])
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    exact_from_oembed(p, &resp.json().await.ok()?)
+}
+
+fn exact_from_oembed(p: crate::profile::Profile, v: &Value) -> Option<ProfileSummary> {
+    let name = v.get("author_name")?.as_str()?.trim();
+    Some(ProfileSummary {
+        username: p.username,
+        display_name: (!name.is_empty()).then(|| name.to_string()),
+        profile_url: p.canonical_url,
+        ..Default::default()
+    })
+}
+
 /// Tries the cache, then each provider in order until one returns profiles.
-/// `explicit` is false for debounced as-you-type searches, which only use
-/// providers without a quota so typing never spends free credits.
+/// `explicit` is false for as-you-type searches, which only read the cache: a web search per
+/// pause in typing gets SearXNG blocked by the search engines and spends free credits.
 /// A cursor `"<provider id>:<cursor>"` continues paging on that provider only.
 pub async fn search_chain(
     providers: &[Box<dyn ProfileSearchProvider>],
@@ -749,15 +787,15 @@ pub async fn search_chain(
             return res;
         }
     }
+    if !explicit {
+        return res;
+    }
     let period = crate::db::usage_period();
     for p in providers {
         if only.is_some_and(|o| o != p.id()) {
             continue;
         }
         let cost = p.cost();
-        if !explicit && (cost > 0.0 || p.monthly_cap().is_some()) {
-            continue;
-        }
         let used = db
             .lock()
             .ok()
@@ -851,7 +889,14 @@ pub fn rank_and_dedupe(page: SearchPage, query: &str, seen: &mut HashSet<String>
         }
         out.push(p);
     }
-    out.sort_by_key(|p| p.username != q); // stable: keeps provider relevance otherwise
+    // Stable: keeps provider relevance within each group.
+    out.sort_by_key(|p| {
+        let name = p.display_name.as_deref().unwrap_or("").to_lowercase();
+        (
+            p.username != q,
+            !p.username.contains(&q) && !name.contains(&q),
+        )
+    });
     SearchPage {
         profiles: out,
         next_cursor: page.next_cursor,
@@ -1101,7 +1146,7 @@ mod tests {
         let page = searxng_at(base).search("mock alex", None).await.unwrap();
         let req = h.await.unwrap();
         assert!(
-            req.starts_with("GET /search?q=site%3Atiktok.com+mock+alex&format=json&pageno=1"),
+            req.starts_with("GET /search?q=site%3Atiktok.com+mock+alex&format=json&engines=yahoo%2Cduckduckgo%2Cgoogle+cse%2Cbrave&pageno=1"),
             "{req}"
         );
         assert_eq!(page.profiles[0].username, "mock_alex");
@@ -1192,6 +1237,18 @@ mod tests {
         assert_eq!(p.next_cursor.as_deref(), Some("2"));
         assert_eq!(parse_tavily(&web).unwrap().profiles.len(), 2);
         assert!(parse_searxng(&json!({"x": 1}), 1).is_err());
+        let blocked = json!({"results": [], "unresponsive_engines": [["duckduckgo", "CAPTCHA"]]});
+        let e = parse_searxng(&blocked, 1).unwrap_err();
+        assert!(e.to_string().contains("duckduckgo: CAPTCHA") && !e.retryable());
+        assert!(parse_searxng(&json!({"results": []}), 1).is_ok());
+
+        let alex = || crate::profile::from_username("alex").unwrap();
+        let p = exact_from_oembed(alex(), &json!({"author_name": "Alex A"})).unwrap();
+        assert_eq!(
+            (p.username.as_str(), p.display_name.as_deref()),
+            ("alex", Some("Alex A"))
+        );
+        assert!(exact_from_oembed(alex(), &json!({"code": 400})).is_none());
 
         let items = json!([
             {"name": ".amool344", "nickName": "Coffee", "fans": 317400, "video": 4156, "verified": false,
@@ -1207,5 +1264,39 @@ mod tests {
         assert!(p.profiles[0].avatar_url.is_some());
         assert_eq!(p.profiles[1].avatar_url, None);
         assert_eq!(p.profiles[1].follower_count, None);
+    }
+
+    #[tokio::test]
+    async fn typing_only_reads_the_cache_even_for_free_providers() {
+        let db = new_db();
+        let free: Vec<Box<dyn ProfileSearchProvider>> = vec![Box::new(mock("searxng"))];
+        let r = search_chain(&free, &db, &cfg(), "mock alex", None, false).await;
+        assert!(r.source.is_none() && r.page.profiles.is_empty() && r.notes.is_empty());
+        search_chain(&free, &db, &cfg(), "mock alex", None, true).await;
+        let r = search_chain(&free, &db, &cfg(), "mock alex", None, false).await;
+        assert!(r.source.unwrap().starts_with("cache"));
+    }
+
+    #[test]
+    fn ranks_exact_then_name_matches_then_the_rest() {
+        let mk = |u: &str, name: Option<&str>| ProfileSummary {
+            username: u.into(),
+            display_name: name.map(Into::into),
+            profile_url: format!("https://www.tiktok.com/@{u}"),
+            ..Default::default()
+        };
+        let page = SearchPage {
+            profiles: vec![
+                mk("bob", None),
+                mk("carol", Some("ALEX C")),
+                mk("dave", Some("Dave")),
+                mk("xalex", None),
+                mk("alex", None),
+            ],
+            next_cursor: None,
+        };
+        let page = rank_and_dedupe(page, "@Alex", &mut HashSet::new());
+        let names: Vec<_> = page.profiles.iter().map(|p| p.username.as_str()).collect();
+        assert_eq!(names, ["alex", "carol", "xalex", "bob", "dave"]);
     }
 }

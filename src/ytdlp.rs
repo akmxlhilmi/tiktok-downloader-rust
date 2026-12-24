@@ -89,7 +89,7 @@ impl JobError {
             msg: msg.into(),
         }
     }
-    fn cancelled() -> Self {
+    pub fn cancelled() -> Self {
         Self::new(ErrKind::Cancelled, "cancelled")
     }
 }
@@ -300,7 +300,7 @@ pub async fn enumerate(
 }
 
 /// Reads "<uploader> <channel id>", refusing a video that belongs to someone else.
-fn parse_channel(line: &str, username: &str) -> Result<String, String> {
+pub fn parse_channel(line: &str, username: &str) -> Result<String, String> {
     let (uploader, id) = line.trim().split_once(' ').unwrap_or_default();
     if !uploader.eq_ignore_ascii_case(username) {
         return Err(format!(
