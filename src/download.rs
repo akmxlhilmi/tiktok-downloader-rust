@@ -163,6 +163,7 @@ pub async fn retry_failed(app: &App, opts: &RunOpts, cancel: &Cancel) -> Result<
             Profile {
                 username: p.username.clone(),
                 canonical_url: p.canonical_url.clone(),
+                video_url: None,
             },
             Source::Retry(rows),
         ));
@@ -211,7 +212,7 @@ async fn run(
         .await
         {
             Ok(r) => {
-                result.failed |= r.counters.failed > 0;
+                result.failed |= r.counters.failed > 0 || r.list_failed;
                 result.incomplete |= !r.discovery_complete;
                 result.cancelled |= r.counters.cancelled > 0 || cancel.is_set();
                 add(&mut all, &r.counters);
@@ -275,6 +276,8 @@ struct Pool {
 struct ProfileResult {
     counters: Counters,
     discovery_complete: bool,
+    /// Nothing could be listed at all.
+    list_failed: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -324,17 +327,23 @@ async fn process_profile(
     ));
 
     let mut c = Counters::default();
+    let mut list_error = None;
     let (candidates, complete) = match source {
         Source::Enumerate => {
             app.log("[INFO] Enumerating accessible profile posts...");
             let (cands, complete, err) = discover(app, profile, opts, cancel).await?;
             if let Some(e) = &err {
-                let msg = match restricted_hint(e) {
-                    Some(h) => format!("[WARN] {h}"),
-                    None => format!("[WARN] Enumeration stopped early: {e}"),
+                let reason = restricted_hint(e).unwrap_or(e);
+                let msg = if cands.is_empty() && !cancel.is_set() {
+                    list_error = Some(format!("Couldn't list this profile: {reason}"));
+                    format!("[FAIL] Couldn't list this profile: {reason}")
+                } else {
+                    format!("[WARN] Enumeration stopped early: {reason}")
                 };
-                app.log(msg.clone());
                 plog.write(&msg);
+                // The raw text tells the possible causes apart when debugging.
+                tracing::warn!(profile = %profile.username, "listing: {e}");
+                app.log(msg);
             }
             if opts.limit.is_some() {
                 app.log("[WARN] A post limit was used: discovery is intentionally incomplete.");
@@ -383,7 +392,6 @@ async fn process_profile(
     let dl = &app.cfg.download;
     let mut queue: Vec<VideoRow> = vec![];
     let mut photos = 0;
-    let mut terminal = 0;
     for cand in &candidates {
         let v = app.db(|d| d.video(row.id, &cand.id))?;
         if dl.video_only && cand.photo_hint {
@@ -391,34 +399,25 @@ async fn process_profile(
             photos += 1;
             continue;
         }
-        match v.status.as_str() {
-            "skipped_nonvideo" => {
-                c.nonvideo += 1;
-                continue;
-            }
-            "skipped_unknown" | "unavailable" => {
-                terminal += 1;
-                continue;
-            }
-            "completed" if dl.skip_existing => {
-                if let Some(fp) = &v.filepath {
-                    let p = app.paths.output.join(fp);
-                    let size = std::fs::metadata(&p).map(|m| m.len() as i64).ok();
-                    if size.is_some_and(|s| s > 0 && Some(s) == v.bytes) {
-                        c.already += 1;
-                        continue;
-                    }
+        // Posts skipped earlier as unavailable or non-video are checked again: that may have been
+        // a temporary TikTok or yt-dlp problem.
+        if v.status == "completed" && dl.skip_existing {
+            if let Some(fp) = &v.filepath {
+                let p = app.paths.output.join(fp);
+                let size = std::fs::metadata(&p).map(|m| m.len() as i64).ok();
+                if size.is_some_and(|s| s > 0 && Some(s) == v.bytes) {
+                    c.already += 1;
+                    continue;
                 }
-                app.db(|d| {
-                    d.set_video_status(
-                        v.id,
-                        "missing",
-                        None,
-                        Some("archived file missing or changed"),
-                    )
-                })?;
             }
-            _ => {}
+            app.db(|d| {
+                d.set_video_status(
+                    v.id,
+                    "missing",
+                    None,
+                    Some("archived file missing or changed"),
+                )
+            })?;
         }
         if dl.skip_existing
             && let Some(existing) = on_disk.get(&cand.id)
@@ -433,11 +432,6 @@ async fn process_profile(
     app.log(format!("[OK]   Found {} posts", c.discovered));
     if photos > 0 {
         app.log(format!("[SKIP] {photos} photo posts"));
-    }
-    if terminal > 0 {
-        app.log(format!(
-            "[SKIP] {terminal} unavailable/unknown-type posts (from earlier runs)"
-        ));
     }
     if c.already > 0 {
         app.log(format!("[SKIP] {} previously downloaded videos", c.already));
@@ -459,6 +453,7 @@ async fn process_profile(
         return Ok(ProfileResult {
             counters: c,
             discovery_complete: complete,
+            list_failed: list_error.is_some(),
         });
     }
 
@@ -468,12 +463,12 @@ async fn process_profile(
     c.cancelled = stats.cancelled;
     c.nonvideo += stats.nonvideo;
     c.bytes_added = stats.bytes;
-    c.video_posts = c.discovered - c.nonvideo - stats.unknown - stats.unavailable - terminal;
+    c.video_posts = c.discovered - c.nonvideo - stats.unknown - stats.unavailable;
 
     export_archive(app, &row)?;
     let status = if c.cancelled > 0 {
         "cancelled"
-    } else if c.failed > 0 {
+    } else if c.failed > 0 || list_error.is_some() {
         "failed"
     } else {
         "completed"
@@ -498,11 +493,8 @@ async fn process_profile(
     if stats.unknown > 0 {
         line(format!("Unknown type skipped:{}", stats.unknown));
     }
-    if stats.unavailable + terminal > 0 {
-        line(format!(
-            "Unavailable:         {}",
-            stats.unavailable + terminal
-        ));
+    if stats.unavailable > 0 {
+        line(format!("Unavailable:         {}", stats.unavailable));
     }
     line(format!("Already downloaded:  {}", c.already));
     line(format!("Newly verified:      {}", c.verified));
@@ -533,11 +525,12 @@ async fn process_profile(
         username: profile.username.clone(),
         counters: c.clone(),
         complete,
-        error: None,
+        error: list_error.clone(),
     });
     Ok(ProfileResult {
         counters: c,
         discovery_complete: complete,
+        list_failed: list_error.is_some(),
     })
 }
 
@@ -550,28 +543,42 @@ async fn discover(
     let mut seen = HashSet::new();
     let mut cands = vec![];
     let mut foreign = 0;
-    let r = ytdlp::enumerate(
+    let user = &profile.username;
+    let mut on_entry = |e| match e {
+        FlatEntry::Post(c) => {
+            // Pinned posts can appear twice; keep the first.
+            if seen.insert(c.id.clone()) {
+                cands.push(c);
+                app.emit(Event::Scanning {
+                    username: user.clone(),
+                    found: cands.len(),
+                });
+            }
+        }
+        FlatEntry::Foreign(_) => foreign += 1,
+        FlatEntry::Invalid => {}
+    };
+    let mut r = ytdlp::enumerate(
         &app.tools,
         &profile.canonical_url,
-        &profile.username,
+        user,
         opts.limit,
         cancel,
-        |e| match e {
-            FlatEntry::Post(c) => {
-                // Pinned posts can appear twice; keep the first.
-                if seen.insert(c.id.clone()) {
-                    cands.push(c);
-                    app.emit(Event::Scanning {
-                        username: profile.username.clone(),
-                        found: cands.len(),
-                    });
-                }
-            }
-            FlatEntry::Foreign(_) => foreign += 1,
-            FlatEntry::Invalid => {}
-        },
+        &mut on_entry,
     )
     .await;
+    if let Some(video) = &profile.video_url
+        && matches!(&r, Ok(o) if o.error.as_deref().is_some_and(|e| e.contains(NO_CHANNEL)))
+    {
+        app.log("[INFO] Trying the account's channel id from the video link...");
+        r = match ytdlp::channel_id(&app.tools, video, user, cancel).await {
+            Ok(id) => {
+                let url = format!("tiktokuser:{id}");
+                ytdlp::enumerate(&app.tools, &url, user, opts.limit, cancel, &mut on_entry).await
+            }
+            Err(e) => Err(e),
+        };
+    }
     if foreign > 0 {
         app.log(format!(
             "[SKIP] {foreign} entries belonging to other accounts"
@@ -1098,10 +1105,20 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// yt-dlp's message when TikTok withholds a profile's video list, in plain words.
 fn restricted_hint(err: &str) -> Option<&'static str> {
-    (err.contains("secondary user ID") || err.contains("private")).then_some(
-        "TikTok doesn't share this account's video list: it is private, or blocks embedding/downloads. Restricted accounts can't be downloaded.",
-    )
+    if err.contains(NO_CHANNEL) {
+        // A misspelled username gives the same error as a restricted account.
+        Some(
+            "the username may be wrong, or the account is private or has embedding turned off. Check the spelling. If the account is public, paste a link to one of its videos instead.",
+        )
+    } else if err.contains("is private") || err.contains("either private") {
+        Some("this account is private, so its videos can't be downloaded.")
+    } else {
+        None
+    }
 }
+
+/// Part of yt-dlp's error when it can't find an account's channel id.
+const NO_CHANNEL: &str = "secondary user ID";
 
 #[cfg(test)]
 mod tests {
@@ -1123,6 +1140,14 @@ mod tests {
         let mut ids: Vec<_> = m.keys().cloned().collect();
         ids.sort();
         assert_eq!(ids, ["111", "222"]);
+    }
+
+    #[test]
+    fn listing_errors_are_explained() {
+        let hint = restricted_hint("ERROR: [tiktok:user] x: Unable to extract secondary user ID.");
+        assert!(hint.unwrap().contains("username may be wrong"));
+        assert!(restricted_hint("ERROR: This user's account is private. Log in").is_some());
+        assert!(restricted_hint("ERROR: [tiktok:user] private_alex: Timed out").is_none());
     }
 
     #[test]

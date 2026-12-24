@@ -38,8 +38,11 @@ pub fn parse_flat_entry(line: &str, username: &str) -> FlatEntry {
         return FlatEntry::Invalid;
     };
     let url = s("url").or_else(|| s("webpage_url")).unwrap_or_default();
-    let owner = crate::profile::profile_of_any_url(&url);
-    if owner.as_ref().map(|p| p.username.as_str()) != Some(username) {
+    // Channel-id listings have `@<channel id>` in the URL, so those name the owner in `uploader`.
+    let owner = crate::profile::profile_of_any_url(&url)
+        .map(|p| p.username)
+        .or_else(|| s("uploader").map(|u| u.to_ascii_lowercase()));
+    if owner.as_deref() != Some(username) {
         return FlatEntry::Foreign(url);
     }
     let photo_thumb = v
@@ -90,11 +93,15 @@ impl JobError {
     }
 }
 
+/// Messages contain the video id, so never match bare numbers: 1.6% of ids contain "429".
 pub fn classify_error(stderr: &str) -> ErrKind {
     let s = stderr.to_ascii_lowercase();
     if s.contains("no video formats found") {
         ErrKind::NonVideo
-    } else if s.contains("429") || s.contains("too many requests") || s.contains("rate limit") {
+    } else if s.contains("http error 429")
+        || s.contains("too many requests")
+        || s.contains("rate limit")
+    {
         ErrKind::RateLimited
     } else if [
         "private",
@@ -104,8 +111,8 @@ pub fn classify_error(stderr: &str) -> ErrKind {
         "does not exist",
         "unsupported url",
         "account is banned",
-        "status code 10204",
-        "status code 10216",
+        "do not have permission",
+        "ip address is blocked from accessing this post", // also returned for deleted posts
     ]
     .iter()
     .any(|k| s.contains(k))
@@ -254,6 +261,49 @@ pub async fn enumerate(
         complete: out.success && limit.is_none(),
         error: (!out.success).then(|| error_summary(&out.stderr_tail)),
     })
+}
+
+/// Reads "<uploader> <channel id>", refusing a video that belongs to someone else.
+fn parse_channel(line: &str, username: &str) -> Result<String, String> {
+    let (uploader, id) = line.trim().split_once(' ').unwrap_or_default();
+    if !uploader.eq_ignore_ascii_case(username) {
+        return Err(format!(
+            "that video belongs to '{uploader}', not @{username}"
+        ));
+    }
+    if !id.starts_with("MS4wLjABAAAA")
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("the video link didn't reveal the account's channel id".into());
+    }
+    Ok(id.to_string())
+}
+
+/// The account's channel id, taken from one of its videos. yt-dlp can list an account by it
+/// when the account has embedding turned off (private accounts stay unavailable).
+pub async fn channel_id(
+    tools: &Tools,
+    video_url: &str,
+    username: &str,
+    cancel: &Cancel,
+) -> Result<String, JobError> {
+    let mut cmd = command(&tools.yt_dlp);
+    cmd.args(["--ignore-config", "--no-warnings", "--no-playlist"])
+        .args(["--print", "%(uploader)s %(channel_id)s", "--", video_url]);
+    let mut line = String::new();
+    let out = run(cmd, cancel, |l, is_err| {
+        if !is_err {
+            line = l.to_string();
+        }
+    })
+    .await?;
+    if !out.success {
+        let msg = error_summary(&out.stderr_tail);
+        return Err(JobError::new(classify_error(&msg), msg));
+    }
+    parse_channel(&line, username).map_err(|e| JobError::new(ErrKind::Terminal, e))
 }
 
 #[derive(Debug, PartialEq)]
@@ -526,6 +576,30 @@ mod tests {
             FlatEntry::Invalid
         );
         assert_eq!(parse_flat_entry("garbage", "tiktok"), FlatEntry::Invalid);
+
+        let by_channel = json!({"id": "3", "uploader": "Alex",
+            "url": "https://www.tiktok.com/@MS4wLjABAAAAwAg0rSzO65WQfz4RzQgGv2Xdv108/video/3"})
+        .to_string();
+        let FlatEntry::Post(c) = parse_flat_entry(&by_channel, "alex") else {
+            panic!()
+        };
+        assert_eq!(c.url, "https://www.tiktok.com/@alex/video/3");
+        assert!(matches!(
+            parse_flat_entry(&by_channel, "bob"),
+            FlatEntry::Foreign(_)
+        ));
+    }
+
+    #[test]
+    fn channel_id_only_from_the_same_account() {
+        let id = "MS4wLjABAAAAab-c_9";
+        assert_eq!(
+            parse_channel(&format!("Alex {id}\r"), "alex").as_deref(),
+            Ok(id)
+        );
+        assert!(parse_channel(&format!("bob {id}"), "alex").is_err());
+        assert!(parse_channel("alex NA", "alex").is_err());
+        assert!(parse_channel("", "alex").is_err());
     }
 
     #[test]
@@ -568,6 +642,16 @@ mod tests {
         assert_eq!(
             classify_error("ERROR: Connection reset"),
             ErrKind::Transient
+        );
+        assert_eq!(
+            classify_error("ERROR: [TikTok] 7429000000000000001: Connection reset"),
+            ErrKind::Transient
+        );
+        assert_eq!(
+            classify_error(
+                "ERROR: [TikTok] 7429000000000000001: Your IP address is blocked from accessing this post"
+            ),
+            ErrKind::Terminal
         );
     }
 

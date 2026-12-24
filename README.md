@@ -23,7 +23,7 @@ Double-click `tiktok-downloader.exe`.
 2. Skips photo posts (recognized from photo-mode metadata or "No video formats found"), live
    streams, audio-only posts and, in strict mode, posts whose type is unknown.
 3. Reconciles with the database and existing files: valid files are skipped, missing ones are
-   downloaded again.
+   downloaded again. Posts skipped earlier as unavailable or non-video are checked again.
 4. Downloads with a global pool of workers (`bv*+ba/b/bv`, sorted by `res,fps,br`), checks each
    file with ffprobe, then moves it into `output\`. Writes `archive\<user>.txt`.
 5. Retries with backoff, uses fewer workers when rate-limited, and marks private or removed posts
@@ -38,8 +38,8 @@ permanently on). Turn them on in Settings → Search. They're tried in this orde
    `docker run -p 8080:8080 searxng/searxng` with `json` added under `search.formats` in its
    `settings.yml`). Results come from web indexes, so follower counts show as `Unknown`.
    If the URL is on this PC (`localhost`), the app starts Docker Desktop and the `searxng`
-   container through the Docker CLI when it opens, and stops them when it closes (Docker itself is
-   left running if other containers are using it).
+   container through the Docker CLI when it opens, and when it closes it stops only what it started
+   (Docker itself is left running if other containers are using it).
 2. **Tavily** (free plan, 1,000 credits a month, no card): before every search the app reads
    Tavily's `/usage` and skips it unless the account is on the free Researcher plan with
    pay-as-you-go off and credits left. Codes 432/433 stop it for the month.
@@ -57,6 +57,8 @@ Other safeguards:
 - An exact `@username` or profile URL always works, even with every provider off.
 - Share links from the TikTok app (`vt.tiktok.com/…`, `vm.tiktok.com/…`) are opened (tiktok.com
   redirects only, at most 5) and the profile they point to is added.
+- A video link adds its creator. If TikTok won't list an account that has embedding turned off, the
+  video link also lets yt-dlp list it by channel id. Private accounts stay unavailable.
 
 ## Build and package
 

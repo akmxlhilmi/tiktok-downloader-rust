@@ -268,7 +268,10 @@ impl Gui {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         for n in names {
-            if let Ok(p) = profile::from_username(&n) {
+            if let Some(p) = profile::from_username(&n)
+                .ok()
+                .or_else(|| profile::profile_of_any_url(&n))
+            {
                 self.queue.push(QueueItem::new(p));
             }
         }
@@ -281,7 +284,10 @@ impl Gui {
         let names: Vec<&str> = self
             .queue
             .iter()
-            .map(|q| q.profile.username.as_str())
+            .map(|q| {
+                let p = &q.profile;
+                p.video_url.as_deref().unwrap_or(&p.username)
+            })
             .collect();
         if let Ok(s) = serde_json::to_string(&names) {
             let tmp = path.with_extension("json.tmp");
@@ -294,9 +300,12 @@ impl Gui {
     fn add_profiles(&mut self, profiles: Vec<Profile>) -> usize {
         let mut added = 0;
         for p in profiles {
-            if !self.queue.iter().any(|q| q.profile == p) {
-                self.queue.push(QueueItem::new(p));
-                added += 1;
+            match self.queue.iter_mut().find(|q| q.profile == p) {
+                Some(q) => q.profile.video_url = p.video_url.or(q.profile.video_url.take()),
+                None => {
+                    self.queue.push(QueueItem::new(p));
+                    added += 1;
+                }
             }
         }
         self.save_queue();
@@ -916,13 +925,17 @@ impl eframe::App for Gui {
         if self.docker.is_some() {
             // The timeout must be created inside the runtime.
             self.rt.block_on(async {
-                let _ = tokio::time::timeout(Duration::from_secs(40), crate::docker::stop()).await;
+                let _ = tokio::time::timeout(Duration::from_secs(120), crate::docker::stop()).await;
             });
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Stopping downloads and Docker takes a while: do it without a frozen window.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         self.drain_events();
         self.poll_search();
         self.poll_resolve();
@@ -960,7 +973,7 @@ impl eframe::App for Gui {
             )
             .show(ui, |ui| {
                 if let Some(err) = self.fatal.clone() {
-                    self.fatal_page(ui, &err);
+                    self.fatal_page(ui, &ctx, &err);
                     return;
                 }
                 egui::ScrollArea::vertical()
@@ -1030,7 +1043,7 @@ impl Gui {
         });
     }
 
-    fn fatal_page(&self, ui: &mut egui::Ui, err: &str) {
+    fn fatal_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, err: &str) {
         page_header(
             ui,
             "⚠",
@@ -1045,6 +1058,14 @@ impl Gui {
         {
             open_folder(&dir);
         }
+        // A broken version must still be able to update itself.
+        if ui
+            .add_enabled(self.update_rx.is_none(), primary("↻  Update app"))
+            .clicked()
+        {
+            self.start_update(ctx, tools::update_app());
+        }
+        self.update_status(ui);
     }
 
     // ---------------- Home ----------------
@@ -1455,7 +1476,7 @@ impl Gui {
             ui.horizontal(|ui| {
                 let te = ui.add(
                     egui::TextEdit::singleline(&mut self.add_input)
-                        .hint_text("https://www.tiktok.com/@username  or  @username  (several: separate with spaces)")
+                        .hint_text("@username, profile link or video link  (several: separate with spaces)")
                         .desired_width(ui.available_width() - 110.0)
                         .min_size(vec2(0.0, 32.0)),
                 );
@@ -1739,6 +1760,8 @@ impl Gui {
             ("⏹", AMBER, "Download Stopped")
         } else if f.failed {
             ("⚠", ACCENT, "Finished with Errors")
+        } else if f.incomplete {
+            ("⚠", AMBER, "Finished, Some Videos Not Listed")
         } else {
             ("✔", GREEN, "Download Completed")
         };
@@ -1762,6 +1785,11 @@ impl Gui {
                 sub.push_str(" Partial downloads were kept and will resume next time.");
             }
             ui.label(RichText::new(sub).color(MUTED));
+            for q in self.queue.iter().filter(|q| q.selected) {
+                if let Some(e) = &q.error {
+                    ui.label(RichText::new(format!("@{}: {e}", q.profile.username)).color(ACCENT));
+                }
+            }
         });
         ui.add_space(18.0);
         let t = &f.totals;
@@ -2429,8 +2457,7 @@ impl Gui {
 
     fn settings_updater(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.label(RichText::new("Updater").size(17.0).strong());
-        let busy = self.update_rx.is_some();
-        let ready = !busy && self.running.is_none();
+        let ready = self.update_rx.is_none() && self.running.is_none();
         ui.label(format!("TikTok Downloader: {}", env!("CARGO_PKG_VERSION")));
         ui.label(RichText::new("Gets the newest version of this app from GitHub. Your videos, history and settings are kept.").color(MUTED));
         ui.add_space(6.0);
@@ -2448,16 +2475,20 @@ impl Gui {
             let tools = core.tools.clone();
             self.start_update(ctx, async move { tools::update_yt_dlp(&tools).await });
         }
-        if busy {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Updating…");
-            });
-        }
         if self.running.is_some() {
             ui.label(
                 RichText::new("Updates are available when no downloads are running.").color(MUTED),
             );
+        }
+        self.update_status(ui);
+    }
+
+    fn update_status(&self, ui: &mut egui::Ui) {
+        if self.update_rx.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Updating…");
+            });
         }
         if let Some((ok, m)) = &self.update_msg {
             ui.label(RichText::new(m).color(if *ok { GREEN } else { ACCENT }));
@@ -2561,6 +2592,9 @@ mod tests {
         assert_eq!(share, ["vt.tiktok.com/ZSx1/"]);
         let names: Vec<_> = ps.iter().map(|p| p.username.as_str()).collect();
         assert_eq!(names, ["alex", "bob"]);
+        let (ps, _) = parse_many("https://www.tiktok.com/@cat/video/123?x=1").unwrap();
+        assert_eq!(ps[0].username, "cat");
+        assert!(ps[0].video_url.is_some());
         assert!(parse_many("   ").is_err());
         assert!(parse_many("@ok plaintext").is_err());
     }

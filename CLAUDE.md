@@ -647,7 +647,8 @@ Copy the release executable into the portable package root alongside `bin/` and 
 | --- | --- |
 | Valid profile URL with query string | Correct canonical profile and username folder. |
 | Exact `@username` | Works without a search provider. |
-| Invalid domain, video URL or traversal-like input | Rejected safely before process launch or folder creation. |
+| Invalid domain or traversal-like input | Rejected safely before process launch or folder creation. |
+| Video URL | Adds the video's creator to the queue. |
 | Windows reserved or colliding folder name | Safely mapped or rejected without overwriting another profile. |
 | Partial username/display-name search | Real results from configured provider, selectable by keyboard. |
 | Search provider offline / empty | Clear status and direct-input fallback; no fake accounts. |

@@ -98,7 +98,7 @@ pub fn check_versions(yt: &str, ffmpeg: &str, ffprobe: &str, today: i64) -> Resu
     Ok(match yt_dlp_age_days(yt, today) {
         None => vec![format!("unrecognized yt-dlp version '{yt}'")],
         Some(age) if age > YTDLP_MAX_AGE_DAYS => vec![format!(
-            "yt-dlp {yt} is {age} days old; TikTok extraction often needs a recent release. Update with --update or menu option 4."
+            "yt-dlp {yt} is {age} days old; TikTok extraction often needs a recent release. Update it in Settings -> Updater."
         )],
         Some(_) => vec![],
     })
