@@ -1,7 +1,10 @@
 use crate::config::{Config, resolve};
 use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub struct Tools {
@@ -213,6 +216,92 @@ pub async fn update_yt_dlp(tools: &Tools) -> Result<String> {
     }
 }
 
+/// The release pages, not api.github.com: the API allows only 60 requests an hour per IP address.
+const RELEASES: &str = "https://github.com/akmxlhilmi/tiktok-downloader-rust/releases";
+
+/// Compares `v1.2.3` release tags; anything unparseable is never newer.
+fn is_newer(tag: &str, current: &str) -> bool {
+    let parse = |s: &str| -> Option<Vec<u64>> {
+        let v: Vec<u64> = s
+            .trim_start_matches('v')
+            .split('.')
+            .map(|n| n.parse().ok())
+            .collect::<Option<_>>()?;
+        (v.len() == 3).then_some(v)
+    };
+    matches!((parse(tag), parse(current)), (Some(a), Some(b)) if a > b)
+}
+
+/// Checks `bytes` against the published SHA-256 (hex), then swaps them in for `exe`.
+/// Windows can't overwrite a running exe but can rename it, so it stays as `*.old.exe`.
+fn install_exe(exe: &Path, bytes: &[u8], sha256: &str) -> Result<()> {
+    let actual: String = Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if !sha256.trim().eq_ignore_ascii_case(&actual) {
+        bail!("the download doesn't match the release checksum; nothing was changed");
+    }
+    let new = exe.with_extension("new.exe");
+    let old = exe.with_extension("old.exe");
+    std::fs::write(&new, bytes)
+        .with_context(|| format!("writing {} (folder not writable?)", new.display()))?;
+    std::fs::rename(exe, &old).context("backing up the current app (is a second copy open?)")?;
+    if let Err(e) = std::fs::rename(&new, exe) {
+        std::fs::rename(&old, exe).context("restoring the current app")?;
+        return Err(e).context("installing the new version; the current one was kept");
+    }
+    Ok(())
+}
+
+/// Updates this app's exe from the latest GitHub release. Takes effect on restart.
+pub async fn update_app() -> Result<String> {
+    // The running version doesn't change until restart, so a second click must not reinstall.
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.load(Ordering::Relaxed) {
+        return Ok(
+            "The app is already updated. Close and reopen it to use the new version.".into(),
+        );
+    }
+    let current = env!("CARGO_PKG_VERSION");
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(600))
+        .user_agent("tiktok-downloader")
+        .build()?;
+    let get = async |url: String| client.get(url).send().await?.error_for_status();
+    // Redirects to .../releases/tag/<tag>, or to the plain list when nothing is published.
+    let page = get(format!("{RELEASES}/latest"))
+        .await
+        .context("checking GitHub for a new version")?;
+    let Some((_, tag)) = page.url().path().split_once("/releases/tag/") else {
+        return Ok(format!(
+            "No app release is published yet (you have {current})."
+        ));
+    };
+    if !is_newer(tag, current) {
+        return Ok(format!("The app is up to date ({current})."));
+    }
+    let file = format!("{RELEASES}/download/{tag}/tiktok-downloader.exe");
+    let sha256 = get(format!("{file}.sha256"))
+        .await
+        .context("downloading the release checksum")?
+        .text()
+        .await?;
+    let bytes = get(file)
+        .await
+        .context("downloading the new version")?
+        .bytes()
+        .await
+        .context("downloading the new version")?;
+    install_exe(&std::env::current_exe()?, &bytes, &sha256)?;
+    INSTALLED.store(true, Ordering::Relaxed);
+    Ok(format!(
+        "App updated: {current} -> {}. Close and reopen it to use the new version.",
+        tag.trim_start_matches('v')
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,5 +330,28 @@ mod tests {
         .unwrap();
         assert!(old[0].contains("days old"));
         assert!(check_versions("2026.12.12", "Python 3", "ffprobe version 9", today).is_err());
+    }
+
+    #[test]
+    fn release_tags() {
+        assert!(is_newer("v0.10.0", "0.9.9"));
+        assert!(!is_newer("v0.2.0", "0.2.0"));
+        assert!(!is_newer("v0.1.9", "0.2.0"));
+        assert!(!is_newer("nightly", "0.2.0"));
+    }
+
+    #[test]
+    fn install_swaps_only_verified_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("app.exe");
+        let old = dir.path().join("app.old.exe");
+        std::fs::write(&exe, "current").unwrap();
+        std::fs::write(&old, "stale backup").unwrap();
+        assert!(install_exe(&exe, b"abc", "00").is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"current");
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        install_exe(&exe, b"abc", abc).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"abc");
+        assert_eq!(std::fs::read(&old).unwrap(), b"current");
     }
 }
