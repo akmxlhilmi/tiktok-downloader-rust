@@ -1,11 +1,21 @@
 use std::fmt;
 use url::Url;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Profile {
     pub username: String,
     pub canonical_url: String,
+    /// One of the account's videos, when the user pasted a video link.
+    pub video_url: Option<String>,
 }
+
+/// The same account, however it was entered.
+impl PartialEq for Profile {
+    fn eq(&self, other: &Self) -> bool {
+        self.username == other.username
+    }
+}
+impl Eq for Profile {}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum InputError {
@@ -24,7 +34,7 @@ impl fmt::Display for InputError {
             Self::Empty => write!(f, "input is empty"),
             Self::PlainText => write!(
                 f,
-                "plain text is not a profile; use @username, a profile URL, or --search"
+                "plain text is not a profile; type @username, paste a profile or video link, or use the Search page"
             ),
             Self::BadUrl => write!(f, "not a valid URL"),
             Self::UnsupportedHost(h) => write!(f, "unsupported domain '{h}' (only tiktok.com)"),
@@ -34,7 +44,7 @@ impl fmt::Display for InputError {
             ),
             Self::NotProfilePath => write!(
                 f,
-                "not a profile URL; expected https://www.tiktok.com/@username"
+                "not a profile or video link; expected https://www.tiktok.com/@username"
             ),
             Self::BadUsername(u) => write!(
                 f,
@@ -65,6 +75,7 @@ pub fn from_username(raw: &str) -> Result<Profile, InputError> {
     Ok(Profile {
         canonical_url: format!("https://www.tiktok.com/@{username}"),
         username,
+        video_url: None,
     })
 }
 
@@ -86,7 +97,8 @@ fn tiktok_url(input: &str) -> Result<Url, InputError> {
     }
 }
 
-/// Parses `@username` or a TikTok profile URL (query string and fragment are dropped).
+/// Parses `@username`, a TikTok profile URL, or a video URL (which means its creator).
+/// Query string and fragment are dropped.
 pub fn parse_input(input: &str) -> Result<Profile, InputError> {
     let s = input.trim();
     if s.is_empty() {
@@ -106,7 +118,7 @@ pub fn parse_input(input: &str) -> Result<Profile, InputError> {
         .unwrap_or_default();
     match segs.as_slice() {
         [first] if first.starts_with('@') => from_username(&first[1..]),
-        _ => Err(InputError::NotProfilePath),
+        _ => profile_of_any_url(s).ok_or(InputError::NotProfilePath),
     }
 }
 
@@ -115,18 +127,10 @@ pub fn is_short_link(input: &str) -> bool {
     tiktok_url(input.trim()) == Err(InputError::ShortLink)
 }
 
-/// Where a share link led: a profile is accepted; a video link names its creator.
+/// Where a share link led: a profile, or a video that names its creator.
 pub fn profile_from_resolved(final_url: &str) -> Result<Profile, String> {
-    match parse_input(final_url) {
-        Ok(p) => Ok(p),
-        Err(_) => match profile_of_any_url(final_url) {
-            Some(p) => Err(format!(
-                "that share link is a video by @{0}, not a profile; enter @{0} to download their videos",
-                p.username
-            )),
-            None => Err("that share link doesn't lead to a TikTok profile".into()),
-        },
-    }
+    parse_input(final_url)
+        .map_err(|_| "that share link doesn't lead to a TikTok profile or video".into())
 }
 
 /// Follows a vm./vt.tiktok.com share link (bounded, tiktok.com hosts only).
@@ -167,8 +171,15 @@ pub async fn resolve_short_link(input: &str) -> Result<Profile, String> {
 /// Used to validate search results.
 pub fn profile_of_any_url(input: &str) -> Option<Profile> {
     let url = tiktok_url(input).ok()?;
-    let first = url.path_segments()?.find(|x| !x.is_empty())?;
-    from_username(first.strip_prefix('@')?).ok()
+    let mut segs = url.path_segments()?.filter(|x| !x.is_empty());
+    let mut p = from_username(segs.next()?.strip_prefix('@')?).ok()?;
+    if segs.next() == Some("video")
+        && let Some(id) = segs.next()
+        && id.chars().all(|c| c.is_ascii_digit())
+    {
+        p.video_url = Some(format!("{}/video/{id}", p.canonical_url));
+    }
+    Some(p)
 }
 
 const RESERVED: [&str; 22] = [
@@ -222,9 +233,14 @@ mod tests {
                 .username,
             "alex"
         );
-        let e = profile_from_resolved("https://www.tiktok.com/@alex/video/7581234567890123456")
-            .unwrap_err();
-        assert!(e.contains("@alex"), "{e}");
+        let p =
+            profile_from_resolved("https://www.tiktok.com/@alex/video/7581234567890123456?_r=1")
+                .unwrap();
+        assert_eq!(p.username, "alex");
+        assert_eq!(
+            p.video_url.as_deref(),
+            Some("https://www.tiktok.com/@alex/video/7581234567890123456")
+        );
         assert!(profile_from_resolved("https://www.tiktok.com/login").is_err());
     }
 
@@ -268,10 +284,6 @@ mod tests {
         assert_eq!(
             parse_input("https://vm.tiktok.com/ZMabc/"),
             Err(InputError::ShortLink)
-        );
-        assert_eq!(
-            parse_input("https://www.tiktok.com/@user/video/7581234567890123456"),
-            Err(InputError::NotProfilePath)
         );
         assert_eq!(
             parse_input("https://www.tiktok.com/explore"),

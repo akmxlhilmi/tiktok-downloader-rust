@@ -1,12 +1,31 @@
 //! Runs the local SearXNG container while the app is open, through the Docker CLI:
-//! starts Docker Desktop (no window) if needed on launch, and stops it again on close.
+//! starts what isn't running yet on launch, and stops only that again on close.
 
 use crate::tools::command;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// shortcut: the container name is fixed; make it a setting if users run several instances.
 pub const CONTAINER: &str = "searxng";
+
+/// What this app started, and so may stop.
+static STARTED_DESKTOP: AtomicBool = AtomicBool::new(false);
+static STARTED_CONTAINER: AtomicBool = AtomicBool::new(false);
+
+/// Held while starting or stopping, so an app reopened right after closing doesn't start
+/// SearXNG while the old one is still stopping it. Windows releases it if the app dies.
+async fn lock() -> Option<std::fs::File> {
+    let path = std::env::temp_dir().join("tiktok-downloader-docker.lock");
+    let f = std::fs::File::create(path).ok()?;
+    for _ in 0..120 {
+        if f.try_lock().is_ok() {
+            return Some(f);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    None
+}
 
 /// Only a SearXNG on this PC is managed; a remote URL is left alone.
 pub fn is_local(url: &str) -> bool {
@@ -33,30 +52,45 @@ async fn docker(args: &[&str], secs: u64) -> Result<String, String> {
     }
 }
 
-/// Starts Docker (if it isn't running) and the SearXNG container.
+/// Starts Docker and the SearXNG container, whichever isn't running.
 pub async fn start() -> Result<(), String> {
+    let _lock = lock().await;
     if docker(&["info", "--format", "{{.ServerVersion}}"], 20)
         .await
         .is_err()
     {
+        STARTED_DESKTOP.store(true, Ordering::Relaxed);
         docker(&["desktop", "start", "--timeout", "180"], 200)
             .await
             .map_err(|e| format!("couldn't start Docker: {e}"))?;
     }
+    if docker(&["inspect", "-f", "{{.State.Running}}", CONTAINER], 15)
+        .await
+        .is_ok_and(|s| s == "true")
+        && !STARTED_DESKTOP.load(Ordering::Relaxed)
+    {
+        return Ok(()); // already running for someone else: leave it alone on close too
+    }
+    STARTED_CONTAINER.store(true, Ordering::Relaxed);
     docker(&["start", CONTAINER], 60)
         .await
         .map(|_| ())
         .map_err(|e| format!("couldn't start the '{CONTAINER}' container: {e}"))
 }
 
-/// Stops the container, then Docker itself unless other containers are still running.
+/// Stops the container and Docker if this app started them; Docker keeps running while other
+/// containers use it.
 pub async fn stop() {
-    let _ = docker(&["stop", "-t", "5", CONTAINER], 30).await;
-    if docker(&["ps", "-q"], 15)
-        .await
-        .is_ok_and(|ids| ids.is_empty())
+    let _lock = lock().await;
+    if STARTED_CONTAINER.load(Ordering::Relaxed) {
+        let _ = docker(&["stop", "-t", "5", CONTAINER], 30).await;
+    }
+    if STARTED_DESKTOP.load(Ordering::Relaxed)
+        && docker(&["ps", "-q"], 15)
+            .await
+            .is_ok_and(|ids| ids.is_empty())
     {
-        let _ = docker(&["desktop", "stop", "--detach"], 20).await;
+        let _ = docker(&["desktop", "stop", "--timeout", "60"], 70).await;
     }
 }
 

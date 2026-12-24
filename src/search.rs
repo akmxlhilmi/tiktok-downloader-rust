@@ -6,7 +6,7 @@
 
 use crate::config::SearchSection;
 use crate::db::Db;
-use crate::profile::{from_username, parse_input, profile_of_any_url};
+use crate::profile::{from_username, profile_of_any_url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -172,7 +172,7 @@ fn profiles_from_web_results(results: &[Value]) -> Vec<ProfileSummary> {
         .filter_map(|r| {
             let url = r.get("url")?.as_str()?;
             let p = profile_of_any_url(url)?;
-            let display_name = if parse_input(url).is_ok() {
+            let display_name = if p.video_url.is_none() {
                 r.get("title")
                     .and_then(Value::as_str)
                     .and_then(display_name_from_title)
