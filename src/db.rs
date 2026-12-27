@@ -186,6 +186,8 @@ pub struct Counters {
     pub discovered: i64,
     pub video_posts: i64,
     pub nonvideo: i64,
+    /// Private, removed, blocked or unrecognized posts. Not stored in the session row.
+    pub unavailable: i64,
     pub already: i64,
     pub verified: i64,
     pub failed: i64,
@@ -206,7 +208,10 @@ impl Db {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        conn.execute_batch(
+            // NORMAL skips a disk flush per row: a power cut can lose the last rows, never corrupt.
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+        )?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version as usize > MIGRATIONS.len() {
             bail!("database is from a newer version of this program");
@@ -337,6 +342,12 @@ impl Db {
             "DELETE FROM search_cache WHERE fetched_at < ?1",
             [now() - 7 * 86_400],
         )?;
+        Ok(())
+    }
+
+    pub fn cache_forget(&self, query: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM search_cache WHERE query=?1", [query])?;
         Ok(())
     }
 
@@ -562,7 +573,7 @@ impl Db {
     pub fn recent_sessions(&self, limit: u32) -> Result<Vec<SessionRow>> {
         let mut st = self.conn.prepare(
             "SELECT id, datetime(started_at,'unixepoch','localtime'), status,
-                    verified, already, failed, bytes_added
+                    verified, already, failed, bytes_added, discovered - video_posts - nonvideo
              FROM sessions ORDER BY id DESC LIMIT ?1",
         )?;
         let mut rows: Vec<SessionRow> = st
@@ -575,6 +586,7 @@ impl Db {
                     already: r.get(4)?,
                     failed: r.get(5)?,
                     bytes: r.get(6)?,
+                    unavailable: r.get(7)?,
                     profiles: vec![],
                 })
             })?
@@ -605,6 +617,7 @@ pub struct SessionRow {
     pub verified: i64,
     pub already: i64,
     pub failed: i64,
+    pub unavailable: i64,
     pub bytes: i64,
     /// (username, output folder name)
     pub profiles: Vec<(String, String)>,

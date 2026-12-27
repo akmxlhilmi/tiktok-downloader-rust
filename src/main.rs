@@ -91,8 +91,10 @@ fn remove_login_leftovers(staging: &std::path::Path) {
     let list = |d: &std::path::Path| std::fs::read_dir(d).into_iter().flatten().flatten();
     for f in list(&std::env::temp_dir()) {
         let name = f.file_name().to_string_lossy().into_owned();
-        if name.starts_with("tiktok-downloader-login-") && name.ends_with(".txt") {
+        if name.starts_with("tiktok-downloader-login-") {
+            // A cookie copy, or a login window's browser folder (locked while still in use).
             let _ = std::fs::remove_file(f.path());
+            let _ = std::fs::remove_dir_all(f.path());
         }
     }
     for post in list(staging).flat_map(|user| list(&user.path())) {

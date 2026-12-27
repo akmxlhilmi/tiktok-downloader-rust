@@ -29,6 +29,19 @@ pub enum FlatEntry {
     Invalid,
 }
 
+/// Photo posts have their pictures under "photomode" addresses.
+fn has_photo_thumbnail(v: &Value) -> bool {
+    v.get("thumbnails")
+        .and_then(Value::as_array)
+        .is_some_and(|ts| {
+            ts.iter().any(|t| {
+                t.get("url")
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| u.contains("photomode"))
+            })
+        })
+}
+
 pub fn parse_flat_entry(line: &str, username: &str) -> FlatEntry {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return FlatEntry::Invalid;
@@ -46,18 +59,8 @@ pub fn parse_flat_entry(line: &str, username: &str) -> FlatEntry {
     if owner.as_deref() != Some(username) {
         return FlatEntry::Foreign(url);
     }
-    let photo_thumb = v
-        .get("thumbnails")
-        .and_then(|t| t.as_array())
-        .is_some_and(|ts| {
-            ts.iter().any(|t| {
-                t.get("url")
-                    .and_then(|u| u.as_str())
-                    .is_some_and(|u| u.contains("photomode"))
-            })
-        });
     FlatEntry::Post(Candidate {
-        photo_hint: photo_thumb || url.contains("/photo/"),
+        photo_hint: has_photo_thumbnail(&v) || url.contains("/photo/"),
         url: format!("https://www.tiktok.com/@{username}/video/{id}"),
         upload_date: s("upload_date")
             .filter(|d| d.len() == 8 && d.chars().all(|c| c.is_ascii_digit())),
@@ -94,16 +97,18 @@ impl JobError {
     }
 }
 
+/// The page describes the post but has no address for its video. Seen on ordinary videos too, so
+/// it doesn't mean the post isn't one.
+pub const NO_STREAM: &str = "TikTok's website gave no video file for this post";
+
 /// Messages contain the video id, so never match bare numbers: 1.6% of ids contain "429".
 pub fn classify_error(stderr: &str) -> ErrKind {
     let s = stderr.to_ascii_lowercase();
-    if s.contains("no video formats found") {
-        ErrKind::NonVideo
-    } else if s.contains("http error 429")
-        || s.contains("too many requests")
-        || s.contains("rate limit")
-    {
+    if s.contains("http error 429") || s.contains("too many requests") || s.contains("rate limit") {
         ErrKind::RateLimited
+    } else if s.trim_end().ends_with("status code 0") {
+        // "Video not available, status code 0": the page came without its data.
+        ErrKind::Transient
     } else if [
         "private",
         "removed",
@@ -113,6 +118,8 @@ pub fn classify_error(stderr: &str) -> ErrKind {
         "unsupported url",
         "account is banned",
         "do not have permission",
+        "requiring login",
+        "log in for access",
         "ip address is blocked from accessing this post", // also returned for deleted posts
     ]
     .iter()
@@ -220,8 +227,12 @@ async fn run(
     ] {
         let tx = tx.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(pipe).lines();
-            while let Ok(Some(l)) = lines.next_line().await {
+            // Not `lines()`: that stops for good at the first byte that isn't UTF-8.
+            let mut pipe = BufReader::new(pipe);
+            let mut buf = vec![];
+            while matches!(pipe.read_until(b'\n', &mut buf).await, Ok(n) if n > 0) {
+                let l = String::from_utf8_lossy(&buf).trim_end().to_string();
+                buf.clear();
                 if tx.send((l, is_err)).is_err() {
                     break;
                 }
@@ -271,12 +282,15 @@ pub async fn enumerate(
     profile_url: &str,
     username: &str,
     limit: Option<u32>,
+    slowly: bool,
     cancel: &Cancel,
     mut on_entry: impl FnMut(FlatEntry),
 ) -> Result<EnumOutcome, JobError> {
     let mut cmd = command(&tools.yt_dlp);
     cmd.args([
         "--ignore-config",
+        "--encoding",
+        "utf-8",
         "--flat-playlist",
         "--dump-json",
         "--yes-playlist",
@@ -284,6 +298,9 @@ pub async fn enumerate(
     ]);
     if let Some(n) = limit {
         cmd.args(["--playlist-end", &n.to_string()]);
+    }
+    if slowly {
+        cmd.args(["--sleep-requests", "2"]);
     }
     let _login = add_login(&mut cmd, crate::login::cookie_file())?;
     cmd.args(["--", profile_url]);
@@ -327,7 +344,8 @@ pub async fn channel_id(
 ) -> Result<String, JobError> {
     let mut cmd = command(&tools.yt_dlp);
     let _login = add_login(&mut cmd, crate::login::cookie_file())?;
-    cmd.args(["--ignore-config", "--no-warnings", "--no-playlist"])
+    cmd.args(["--ignore-config", "--encoding", "utf-8"])
+        .args(["--no-warnings", "--no-playlist"])
         .args(["--print", "%(uploader)s %(channel_id)s", "--", video_url]);
     let mut line = String::new();
     let out = run(cmd, cancel, |l, is_err| {
@@ -346,6 +364,8 @@ pub async fn channel_id(
 #[derive(Debug, PartialEq)]
 pub enum PostKind {
     Video,
+    /// Not a photo post, but only its music has an address.
+    NoStream,
     NonVideo(String),
     Unknown(String),
 }
@@ -375,7 +395,11 @@ pub fn classify_info(v: &Value) -> PostKind {
     if vcodecs.iter().any(|c| matches!(c, Some(c) if *c != "none")) {
         PostKind::Video
     } else if vcodecs.iter().all(|c| *c == Some("none")) {
-        PostKind::NonVideo("audio-only post".into())
+        if has_photo_thumbnail(v) {
+            PostKind::NonVideo("photo post".into())
+        } else {
+            PostKind::NoStream
+        }
     } else {
         PostKind::Unknown("video stream presence unknown".into())
     }
@@ -419,6 +443,8 @@ pub async fn extract(
     let _login = add_login(&mut cmd, crate::login::cookie_file())?;
     cmd.args([
         "--ignore-config",
+        "--encoding",
+        "utf-8",
         "--no-playlist",
         "--dump-single-json",
         "--no-warnings",
@@ -435,6 +461,9 @@ pub async fn extract(
     .await?;
     if !out.success {
         let msg = error_summary(&out.stderr_tail);
+        if msg.contains("No video formats found") {
+            return Err(JobError::new(ErrKind::Terminal, NO_STREAM));
+        }
         return Err(JobError::new(classify_error(&msg), msg));
     }
     let v: Value = serde_json::from_str(&json)
@@ -488,6 +517,8 @@ pub fn download_args(
 ) -> Vec<OsString> {
     let mut a: Vec<OsString> = [
         "--ignore-config",
+        "--encoding", // piped output is in the Windows code page otherwise, mangling paths
+        "utf-8",
         "--no-playlist",
         "--newline",
         "--progress",
@@ -628,6 +659,21 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn output_that_is_not_utf8_does_not_stop_the_reader() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("out.txt");
+        std::fs::write(&f, b"J\xfcrgen\r\nlast\r\n").unwrap();
+        let mut cmd = command(Path::new("cmd"));
+        cmd.args(["/c", "type"]).arg(&f);
+        let (_tx, cancel) = crate::tools::cancel_pair();
+        let mut seen = vec![];
+        run(cmd, &cancel, |l, _| seen.push(l.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(seen, ["J\u{fffd}rgen", "last"]);
+    }
+
     #[test]
     fn login_copy_is_deleted_after_use() {
         let mut cmd = command(Path::new("y"));
@@ -657,7 +703,10 @@ mod tests {
         assert_eq!(classify_info(&video), PostKind::Video);
         assert_eq!(selected_has_audio(&video), Some(true));
         let audio = json!({"formats": [{"vcodec": "none", "acodec": "mp3"}]});
-        assert!(matches!(classify_info(&audio), PostKind::NonVideo(_)));
+        assert_eq!(classify_info(&audio), PostKind::NoStream);
+        let photo = json!({"formats": [{"vcodec": "none", "acodec": "mp3"}],
+            "thumbnails": [{"url": "https://p16.tiktokcdn.com/tos-maliva-i-photomode-us/x.jpeg"}]});
+        assert!(matches!(classify_info(&photo), PostKind::NonVideo(_)));
         assert!(matches!(
             classify_info(&json!({"formats": [{"acodec": "aac"}]})),
             PostKind::Unknown(_)
@@ -677,15 +726,25 @@ mod tests {
     #[test]
     fn classifies_errors() {
         assert_eq!(
-            classify_error("ERROR: [TikTok] 1: No video formats found!"),
-            ErrKind::NonVideo
-        );
-        assert_eq!(
             classify_error("HTTP Error 429: Too Many Requests"),
             ErrKind::RateLimited
         );
         assert_eq!(
             classify_error("ERROR: This video is private"),
+            ErrKind::Terminal
+        );
+        assert_eq!(
+            classify_error("ERROR: Video not available, status code 0"),
+            ErrKind::Transient
+        );
+        assert_eq!(
+            classify_error("ERROR: Video not available, status code 100"),
+            ErrKind::Terminal
+        );
+        assert_eq!(
+            classify_error(
+                "This post may not be comfortable for some audiences. Log in for access"
+            ),
             ErrKind::Terminal
         );
         assert_eq!(

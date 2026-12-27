@@ -38,10 +38,7 @@ impl fmt::Display for InputError {
             ),
             Self::BadUrl => write!(f, "not a valid URL"),
             Self::UnsupportedHost(h) => write!(f, "unsupported domain '{h}' (only tiktok.com)"),
-            Self::ShortLink => write!(
-                f,
-                "share links (vm./vt.tiktok.com) are opened when you add them"
-            ),
+            Self::ShortLink => write!(f, "share links are opened when you add them"),
             Self::NotProfilePath => write!(
                 f,
                 "not a profile or video link; expected https://www.tiktok.com/@username"
@@ -91,6 +88,9 @@ fn tiktok_url(input: &str) -> Result<Url, InputError> {
     }
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
     match host.as_str() {
+        "tiktok.com" | "www.tiktok.com" | "m.tiktok.com" if url.path().starts_with("/t/") => {
+            Err(InputError::ShortLink)
+        }
         "tiktok.com" | "www.tiktok.com" | "m.tiktok.com" => Ok(url),
         "vm.tiktok.com" | "vt.tiktok.com" => Err(InputError::ShortLink),
         _ => Err(InputError::UnsupportedHost(host)),
@@ -122,7 +122,7 @@ pub fn parse_input(input: &str) -> Result<Profile, InputError> {
     }
 }
 
-/// True for TikTok app share links (vm./vt.tiktok.com).
+/// True for TikTok app share links (vm./vt.tiktok.com and tiktok.com/t/).
 pub fn is_short_link(input: &str) -> bool {
     tiktok_url(input.trim()) == Err(InputError::ShortLink)
 }
@@ -133,7 +133,7 @@ pub fn profile_from_resolved(final_url: &str) -> Result<Profile, String> {
         .map_err(|_| "that share link doesn't lead to a TikTok profile or video".into())
 }
 
-/// Follows a vm./vt.tiktok.com share link (bounded, tiktok.com hosts only).
+/// Follows a TikTok share link (bounded, tiktok.com hosts only).
 pub async fn resolve_short_link(input: &str) -> Result<Profile, String> {
     let policy = reqwest::redirect::Policy::custom(|a| {
         let host = a.url().host_str().unwrap_or("").to_ascii_lowercase();
@@ -225,6 +225,7 @@ mod tests {
     fn share_links_are_recognized_and_resolved_safely() {
         assert!(is_short_link("https://vt.tiktok.com/ZSabc123/"));
         assert!(is_short_link("vm.tiktok.com/ZSabc123"));
+        assert!(is_short_link("https://www.tiktok.com/t/ZTabc123/"));
         assert!(!is_short_link("https://www.tiktok.com/@alex"));
         assert!(!is_short_link("https://vt.example.com/x"));
         assert_eq!(

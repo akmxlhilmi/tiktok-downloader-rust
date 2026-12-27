@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Config {
     pub app: AppSection,
@@ -12,7 +12,7 @@ pub struct Config {
     pub logging: LoggingSection,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct AppSection {
     pub output_dir: String,
@@ -34,7 +34,7 @@ impl Default for AppSection {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct ToolsSection {
     pub yt_dlp: String,
@@ -55,7 +55,7 @@ impl Default for ToolsSection {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct DownloadSection {
     pub max_concurrent_downloads: usize,
@@ -104,7 +104,7 @@ impl Default for DownloadSection {
 
 /// Free-only search. Providers are tried in order: SearXNG, Tavily (free plan),
 /// Apify (Free plan). API keys live in Windows Credential Manager, not here.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct SearchSection {
     pub page_size: u32,
@@ -136,7 +136,7 @@ impl Default for SearchSection {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct SearxngSection {
     pub enabled: bool,
@@ -149,7 +149,7 @@ pub const TAVILY_FREE_CREDITS: u32 = 1000;
 /// Apify Free plan: $5 of usage per month, then it pauses (no billing).
 pub const APIFY_FREE_USD: f64 = 5.0;
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct TavilySection {
     pub enabled: bool,
@@ -166,7 +166,7 @@ impl Default for TavilySection {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct ApifySection {
     pub enabled: bool,
@@ -191,7 +191,7 @@ impl Default for ApifySection {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct LoggingSection {
     pub level: String,

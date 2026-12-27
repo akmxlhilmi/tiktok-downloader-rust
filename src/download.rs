@@ -181,6 +181,7 @@ async fn run(
     let session = app.db(|d| d.start_session())?;
     let sem = Arc::new(Semaphore::new(app.cfg.download.max_concurrent_downloads));
     let limit = Arc::new(AtomicUsize::new(app.cfg.download.max_concurrent_downloads));
+    let excess = Arc::new(AtomicUsize::new(0));
     let limiter = Arc::new(Limiter::new(
         app.cfg.download.min_start_interval_ms,
         app.cfg.download.max_start_interval_ms,
@@ -196,6 +197,7 @@ async fn run(
         let pool = Pool {
             sem: sem.clone(),
             limit: limit.clone(),
+            excess: excess.clone(),
             limiter: limiter.clone(),
         };
         match process_profile(
@@ -259,6 +261,7 @@ fn add(a: &mut Counters, b: &Counters) {
     a.discovered += b.discovered;
     a.video_posts += b.video_posts;
     a.nonvideo += b.nonvideo;
+    a.unavailable += b.unavailable;
     a.already += b.already;
     a.verified += b.verified;
     a.failed += b.failed;
@@ -270,7 +273,20 @@ fn add(a: &mut Counters, b: &Counters) {
 struct Pool {
     sem: Arc<Semaphore>,
     limit: Arc<AtomicUsize>,
+    /// Workers to retire: the next jobs to finish keep their permits out of the pool.
+    excess: Arc<AtomicUsize>,
     limiter: Arc<Limiter>,
+}
+
+impl Pool {
+    fn release(&self, permit: tokio::sync::OwnedSemaphorePermit) {
+        let retire = self
+            .excess
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        if retire.is_ok() {
+            permit.forget();
+        }
+    }
 }
 
 struct ProfileResult {
@@ -292,7 +308,7 @@ async fn process_profile(
     cancel: &Cancel,
     pool: Pool,
 ) -> Result<ProfileResult> {
-    let row = app.db(|d| {
+    let mut row = app.db(|d| {
         d.assign_profile(
             &profile.username,
             &profile.canonical_url,
@@ -371,6 +387,10 @@ async fn process_profile(
     };
 
     if let Some(acc) = candidates.iter().find_map(|c| c.account_id.clone()) {
+        // Moving the old videos away is how the user settles a username that changed hands.
+        if scan_output(&out_dir).is_empty() {
+            row.account_id = None;
+        }
         let name = candidates.iter().find_map(|c| c.display_name.clone());
         if let Some(note) = app.db(|d| d.bind_account(&row, &acc, name.as_deref()))? {
             app.log(format!("[WARN] {note}"));
@@ -437,7 +457,9 @@ async fn process_profile(
         app.log(format!("[SKIP] {} previously downloaded videos", c.already));
     }
     if !complete {
-        app.log("[WARN] Discovery INCOMPLETE â€” older posts may be missing; run again later to continue.");
+        app.log(
+            "[WARN] Discovery INCOMPLETE: older posts may be missing; run again later to continue.",
+        );
     }
     app.emit(Event::Queued {
         username: profile.username.clone(),
@@ -463,9 +485,13 @@ async fn process_profile(
     c.cancelled = stats.cancelled;
     c.nonvideo += stats.nonvideo;
     c.bytes_added = stats.bytes;
-    c.video_posts = c.discovered - c.nonvideo - stats.unknown - stats.unavailable;
+    c.unavailable = stats.unknown + stats.unavailable;
+    c.video_posts = c.discovered - c.nonvideo - c.unavailable;
 
-    export_archive(app, &row)?;
+    // The list is only a copy of the database: failing to write it must not fail the downloads.
+    if let Err(e) = export_archive(app, &row) {
+        app.log(format!("[WARN] The archive list was not updated: {e:#}"));
+    }
     let status = if c.cancelled > 0 {
         "cancelled"
     } else if c.failed > 0 || list_error.is_some() {
@@ -509,11 +535,12 @@ async fn process_profile(
     line(format!("Output: {}", out_dir.display()));
     plog.write(&sum);
     app.log(format!(
-        "[INFO] @{}: {} new, {} already, {} skipped, {} failed{}",
+        "[INFO] @{}: {} new, {} already, {} non-video, {} not available, {} failed{}",
         profile.username,
         c.verified,
         c.already,
         c.nonvideo,
+        c.unavailable,
         c.failed,
         if complete {
             ""
@@ -558,35 +585,59 @@ async fn discover(
         FlatEntry::Foreign(_) => foreign += 1,
         FlatEntry::Invalid => {}
     };
-    let mut r = ytdlp::enumerate(
-        &app.tools,
-        &profile.canonical_url,
-        user,
-        opts.limit,
-        cancel,
-        &mut on_entry,
-    )
-    .await;
-    if matches!(&r, Ok(o) if o.error.as_deref().is_some_and(|e| e.contains(NO_CHANNEL))) {
-        app.log("[INFO] Looking the account up on TikTok's website...");
-        let mut id = crate::login::channel_id(user, cancel).await;
-        if let (Err(e), Some(video)) = (&id, &profile.video_url)
-            && e.kind != ErrKind::Cancelled
-        {
-            id = ytdlp::channel_id(&app.tools, video, user, cancel).await;
-        }
-        r = match id {
-            Ok(id) => {
-                let url = format!("tiktokuser:{id}");
-                ytdlp::enumerate(&app.tools, &url, user, opts.limit, cancel, &mut on_entry).await
-            }
-            Err(e) if e.kind == ErrKind::Cancelled => Err(e),
-            Err(e) => {
-                tracing::warn!(profile = %user, "account lookup: {}", e.msg);
-                r // its error explains more
-            }
+    let mut url = profile.canonical_url.clone();
+    let mut retries = 0;
+    let r = loop {
+        let r = ytdlp::enumerate(
+            &app.tools,
+            &url,
+            user,
+            opts.limit,
+            retries > 0,
+            cancel,
+            &mut on_entry,
+        )
+        .await;
+        let Ok(Some(error)) = r.as_ref().map(|o| o.error.as_deref()) else {
+            break r;
         };
-    }
+        if error.contains(NO_CHANNEL) && url == profile.canonical_url {
+            app.log("[INFO] Looking the account up on TikTok's website...");
+            let mut id = crate::login::channel_id(user, cancel).await;
+            if let (Err(e), Some(video)) = (&id, &profile.video_url)
+                && e.kind != ErrKind::Cancelled
+            {
+                id = ytdlp::channel_id(&app.tools, video, user, cancel).await;
+            }
+            match id {
+                Ok(id) => {
+                    url = format!("tiktokuser:{id}");
+                    continue;
+                }
+                Err(e) if e.kind == ErrKind::Cancelled => break Err(e),
+                Err(e) => {
+                    tracing::warn!(profile = %user, "account lookup: {}", e.msg);
+                    break r; // its error explains more
+                }
+            }
+        }
+        // yt-dlp gives up at the first refused page and can't continue from there: list again,
+        // slower. Posts already found are not added twice.
+        if retries >= 2 || !worth_listing_again(error) {
+            break r;
+        }
+        retries += 1;
+        let wait = backoff(retries);
+        app.log(format!(
+            "[WARN] TikTok interrupted the list of posts. Trying again in {}s...",
+            wait.as_secs()
+        ));
+        let mut stop = cancel.clone();
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = stop.wait() => break Err(JobError::cancelled()),
+        }
+    };
     if foreign > 0 {
         app.log(format!(
             "[SKIP] {foreign} entries belonging to other accounts"
@@ -602,6 +653,14 @@ async fn discover(
         Err(e) if e.kind == ErrKind::Cancelled => Ok((cands, false, Some("cancelled".into()))),
         Err(e) => Ok((cands, false, Some(e.msg))),
     }
+}
+
+fn worth_listing_again(error: &str) -> bool {
+    !error.contains(NO_CHANNEL)
+        && matches!(
+            ytdlp::classify_error(error),
+            ErrKind::RateLimited | ErrKind::Transient
+        )
 }
 
 fn check_writable(dir: &Path) -> Result<()> {
@@ -640,7 +699,8 @@ fn scan_output(dir: &Path) -> HashMap<String, PathBuf> {
             .and_then(|x| x.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if !p.is_file() || matches!(ext.as_str(), "part" | "ytdl" | "tmp" | "json" | "") {
+        // Only finished videos: never `.part`, or the half-made copy `move_file` leaves after a crash.
+        if !p.is_file() || !matches!(ext.as_str(), "mp4" | "mkv" | "webm" | "mov" | "m4v" | "flv") {
             continue;
         }
         if let Some(id) = p
@@ -828,7 +888,11 @@ async fn job(s: Arc<Shared>, v: VideoRow) -> Outcome {
     };
     let outcome = match permit {
         None => Outcome::Cancelled,
-        Some(_permit) => run_attempts(&s, &v).await,
+        Some(permit) => {
+            let o = run_attempts(&s, &v).await;
+            s.pool.release(permit);
+            o
+        }
     };
     let (state, status) = match &outcome {
         Outcome::Verified(_) => ("completed", None),
@@ -836,7 +900,14 @@ async fn job(s: Arc<Shared>, v: VideoRow) -> Outcome {
         Outcome::Unknown => ("skipped", Some("skipped_unknown")),
         Outcome::Unavailable => ("skipped", Some("unavailable")),
         Outcome::Failed => ("failed", Some("failed")),
-        Outcome::Cancelled => ("cancelled", Some("cancelled")),
+        // Stopping a re-check of a skipped post doesn't make it an unfinished video.
+        Outcome::Cancelled => (
+            "cancelled",
+            Some(match v.status.as_str() {
+                s @ ("skipped_nonvideo" | "skipped_unknown" | "unavailable") => s,
+                _ => "cancelled",
+            }),
+        ),
     };
     if let Some(st) = status {
         // Keep the last error recorded by run_attempts.
@@ -876,7 +947,7 @@ async fn run_attempts(s: &Shared, v: &VideoRow) -> Outcome {
         if cancel.is_set() {
             return Outcome::Cancelled;
         }
-        s.state(&v.post_id, "waiting for start slot");
+        s.state(&v.post_id, "waiting");
         tokio::select! {
             _ = s.pool.limiter.wait() => {}
             _ = cancel.wait() => return Outcome::Cancelled,
@@ -885,7 +956,7 @@ async fn run_attempts(s: &Shared, v: &VideoRow) -> Outcome {
             d.set_video_status(v.id, "downloading", None, None)?;
             d.set_job(s.session, v.id, "downloading", attempt + 1, None, None)
         });
-        let err = match attempt_once(s, v).await {
+        let err = match attempt_once(s, v, attempt).await {
             Ok(o) => return o,
             Err(e) => e,
         };
@@ -950,12 +1021,7 @@ fn reduce_concurrency(pool: &Pool, app: &App) {
             .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     {
-        let sem = pool.sem.clone();
-        tokio::spawn(async move {
-            if let Ok(p) = sem.acquire_owned().await {
-                p.forget();
-            }
-        });
+        pool.excess.fetch_add(1, Ordering::SeqCst);
         app.log(format!(
             "[WARN] Rate limited: reducing concurrent downloads to {}",
             cur - 1
@@ -963,13 +1029,17 @@ fn reduce_concurrency(pool: &Pool, app: &App) {
     }
 }
 
-async fn attempt_once(s: &Shared, v: &VideoRow) -> Result<Outcome, JobError> {
+async fn attempt_once(s: &Shared, v: &VideoRow, attempt: u32) -> Result<Outcome, JobError> {
     let cfg = &s.app.cfg.download;
     let staging = s.stage_dir.join(&v.post_id);
-    s.state(&v.post_id, "extracting metadata");
+    s.state(&v.post_id, "getting video info");
     let ex = ytdlp::extract(&s.app.tools, cfg, &v.post_url, &staging, &s.cancel).await?;
     match &ex.kind {
         PostKind::Video => {}
+        PostKind::NoStream => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(JobError::new(ErrKind::Terminal, ytdlp::NO_STREAM));
+        }
         PostKind::NonVideo(reason) => {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(JobError::new(ErrKind::NonVideo, reason.clone()));
@@ -1014,7 +1084,9 @@ async fn attempt_once(s: &Shared, v: &VideoRow) -> Result<Outcome, JobError> {
     });
     s.state(&v.post_id, "verifying");
     let info = if cfg.verify_files {
-        match verify::verify(&s.app.tools.ffprobe, &file, ex.has_audio).await {
+        // yt-dlp assumes TikTok videos have sound, so a second file without any is really silent.
+        let expect_audio = if attempt == 0 { ex.has_audio } else { None };
+        match verify::verify(&s.app.tools.ffprobe, &file, expect_audio).await {
             Ok(i) => i,
             Err(e) => {
                 quarantine(&s.stage_dir, &file);
@@ -1124,14 +1196,16 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// yt-dlp's message when TikTok withholds a profile's video list, in plain words.
 fn restricted_hint(err: &str) -> Option<&'static str> {
-    if err.contains(NO_CHANNEL) {
+    if ytdlp::classify_error(err) == ErrKind::RateLimited {
+        Some("TikTok is asking to slow down. Wait a while, then download this profile again.")
+    } else if err.contains(NO_CHANNEL) {
         // A misspelled username gives the same error as a restricted account.
         Some(
-            "TikTok didn't show this profile. The username may be wrong: check the spelling. If the profile only shows after logging in, press Log in to TikTok (bottom left) and try again.",
+            "TikTok didn't show this profile. The username may be wrong: check the spelling. If the profile only shows after logging in, press Log in to TikTok (bottom left) and try again. Already logged in? Log out first, then log in again.",
         )
     } else if err.contains("is private") || err.contains("either private") {
         Some(
-            "TikTok isn't showing its videos: the account is private, or only some logged-in users may see it. Press Log in to TikTok (bottom left) and use an account that can see them.",
+            "TikTok isn't showing its videos: the account is private, or only some logged-in users may see it. Press Log in to TikTok (bottom left) and use an account that can see them. Already logged in? Log out first, then log in again.",
         )
     } else {
         None
@@ -1154,6 +1228,8 @@ mod tests {
             "20261218_333.mp4.part",
             "notes.txt",
             "x_abc.mp4",
+            "20261218_444.partial-copy",
+            "20261218_555.jpg",
         ] {
             std::fs::write(d.path().join(f), b"x").unwrap();
         }
@@ -1172,6 +1248,28 @@ mod tests {
         let hint = restricted_hint("ERROR: [tiktok:user] x: This account is either private or ...");
         assert!(hint.unwrap().contains("Log in to TikTok"));
         assert!(restricted_hint("ERROR: [tiktok:user] private_alex: Timed out").is_none());
+
+        let refused =
+            "ERROR: nasa: Unable to download JSON metadata: HTTP Error 429: Too Many Requests";
+        assert!(worth_listing_again(refused));
+        assert!(restricted_hint(refused).unwrap().contains("slow down"));
+        assert!(!worth_listing_again("Unable to extract secondary user ID"));
+        assert!(!worth_listing_again("This user's account is private"));
+    }
+
+    #[tokio::test]
+    async fn rate_limit_retires_a_worker_while_jobs_wait() {
+        let pool = Pool {
+            sem: Arc::new(Semaphore::new(2)),
+            limit: Arc::new(AtomicUsize::new(2)),
+            excess: Arc::new(AtomicUsize::new(1)),
+            limiter: Arc::new(Limiter::new(0, 0)),
+        };
+        for _ in 0..3 {
+            let p = pool.sem.clone().acquire_owned().await.unwrap();
+            pool.release(p);
+        }
+        assert_eq!(pool.sem.available_permits(), 1);
     }
 
     #[test]

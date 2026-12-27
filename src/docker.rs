@@ -74,11 +74,17 @@ pub async fn start() -> Result<(), String> {
         .await
         .is_err()
     {
-        STARTED_DESKTOP.store(true, Ordering::Relaxed);
-        if let Some(dir) = std::env::var_os("APPDATA")
-            && let Err(e) = start_in_tray(&Path::new(&dir).join("Docker/settings-store.json"))
-        {
-            tracing::warn!("couldn't set Docker to start in the tray: {e}");
+        // Docker answers this while it is still starting: then someone else started it.
+        let booting = docker(&["desktop", "status"], 15)
+            .await
+            .is_ok_and(|s| !s.contains("stopped"));
+        if !booting {
+            STARTED_DESKTOP.store(true, Ordering::Relaxed);
+            if let Some(dir) = std::env::var_os("APPDATA")
+                && let Err(e) = start_in_tray(&Path::new(&dir).join("Docker/settings-store.json"))
+            {
+                tracing::warn!("couldn't set Docker to start in the tray: {e}");
+            }
         }
         docker(&["desktop", "start", "--timeout", "180"], 200)
             .await

@@ -27,7 +27,7 @@ per process. The hidden window that looks up an account uses the login too. **Lo
 
 1. Lists the profile with yt-dlp (all pages) and stores every post in `data\downloader.db`.
 2. Skips photo posts (recognized from photo-mode metadata or "No video formats found"), live
-   streams, posts TikTok gives only the sound for (some videos play only in its phone app) and, in strict mode, posts whose type is unknown.
+   streams, posts for which TikTok's website gives no video file (reported as "Not available") and, in strict mode, posts whose type is unknown.
 3. Reconciles with the database and existing files: valid files are skipped, missing ones are
    downloaded again. Posts skipped earlier as unavailable or non-video are checked again.
 4. Downloads with a global pool of workers (`bv*+ba/b/bv`, sorted by `res,fps,br`), checks each
@@ -41,7 +41,7 @@ yt-dlp can't search TikTok, so name search uses **free providers only** (Free-on
 permanently on). Turn them on in Settings → Search. They're tried in this order:
 
 1. **SearXNG**: free and unlimited. Point it at your own instance (for example
-   `docker run -p 8080:8080 searxng/searxng` with `json` added under `search.formats` in its
+   `docker run -d --name searxng -p 8080:8080 searxng/searxng` (keep that name) with `json` added under `search.formats` in its
    `settings.yml`). Results come from web indexes, so follower counts show as `Unknown`.
    If the URL is on this PC (`localhost`), the app starts Docker Desktop and the `searxng`
    container through the Docker CLI when it opens, and when it closes it stops only what it started

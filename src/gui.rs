@@ -15,6 +15,11 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 const ACCENT: Color32 = Color32::from_rgb(254, 44, 85);
+/// Darker than ACCENT, so white text on it is readable (4.7:1).
+const ACCENT_FILL: Color32 = Color32::from_rgb(225, 29, 72);
+/// ACCENT for small text on its own tint.
+const ACCENT_TEXT: Color32 = Color32::from_rgb(255, 110, 138);
+const OUTLINE: Color32 = Color32::from_rgb(110, 110, 116);
 const CYAN: Color32 = Color32::from_rgb(37, 244, 238);
 const BG: Color32 = Color32::from_rgb(17, 17, 19);
 const SIDEBAR: Color32 = Color32::from_rgb(23, 23, 26);
@@ -112,6 +117,10 @@ struct Finished {
     folders: Vec<PathBuf>,
 }
 
+type Versions = (String, String, String);
+/// What an update or login ended with, and the tool versions after it.
+type UpdateResult = (Result<String, String>, Option<Versions>);
+
 pub struct Gui {
     core: Option<App>,
     fatal: Option<String>,
@@ -158,11 +167,17 @@ pub struct Gui {
     apify_key: String,
     quota_rx: Option<Receiver<(&'static str, Result<String, String>)>>,
     quota: BTreeMap<&'static str, Result<String, String>>,
-    update_rx: Option<Receiver<Result<String, String>>>,
+    update_rx: Option<Receiver<UpdateResult>>,
     /// Local SearXNG in Docker: None = not managed, Some(None) = starting, Some(Some(r)) = done.
     docker: Option<Option<Result<(), String>>>,
     docker_rx: Option<Receiver<Result<(), String>>>,
     update_msg: Option<(bool, String)>,
+    logged_in: bool,
+    /// "Clear list" was clicked once and asks again.
+    confirm_clear: bool,
+    /// The window was closed during work: ask first, then `quit`.
+    ask_quit: bool,
+    quit: bool,
 }
 
 impl Gui {
@@ -230,6 +245,10 @@ impl Gui {
             docker: None,
             docker_rx: None,
             update_msg: None,
+            logged_in: crate::login::saved(),
+            confirm_clear: false,
+            ask_quit: false,
+            quit: false,
         };
         gui.load_queue();
         gui.start_docker(&cc.egui_ctx);
@@ -324,6 +343,12 @@ impl Gui {
         if self.running.is_some() {
             return;
         }
+        if self.update_rx.is_some() {
+            self.show_queue();
+            self.add_error =
+                Some("Wait for the update or login to finish, then start again.".into());
+            return;
+        }
         let profiles: Vec<Profile> = if retry {
             let list = core.db(|d| d.profiles_with_retryable()).unwrap_or_default();
             for (p, _) in &list {
@@ -389,6 +414,12 @@ impl Gui {
         self.page = Page::Downloads;
     }
 
+    /// The Downloads page with the list, not the result of the last run.
+    fn show_queue(&mut self) {
+        self.finished = None;
+        self.page = Page::Downloads;
+    }
+
     fn item(&mut self, username: &str) -> Option<&mut QueueItem> {
         self.queue
             .iter_mut()
@@ -447,6 +478,7 @@ impl Gui {
                         speed: 0.0,
                     });
                     j.state = state;
+                    j.speed = 0.0;
                 }
                 Event::JobProgress {
                     username,
@@ -474,8 +506,11 @@ impl Gui {
                     bytes,
                 } => {
                     self.jobs.remove(&post_id);
+                    // After Stop, every waiting video ends at once: that isn't progress.
+                    let stopped =
+                        self.running.as_ref().is_some_and(|r| r.stopping) && ok && bytes == 0;
                     if let Some(q) = self.item(&username) {
-                        q.done += 1;
+                        q.done += usize::from(!stopped);
                         q.bytes += bytes;
                         if !ok {
                             q.failed += 1;
@@ -522,7 +557,7 @@ impl Gui {
                         .map(|a| {
                             self.queue
                                 .iter()
-                                .filter(|q| q.selected)
+                                .filter(|q| q.status != Status::Ready) // added during the run
                                 .map(|q| a.paths.output.join(folder_name(&q.profile.username)))
                                 .collect()
                         })
@@ -552,14 +587,26 @@ impl Gui {
         let q = if more {
             self.searched_query.clone()
         } else {
-            self.query.trim().to_string()
+            // A pasted profile link means its username.
+            let q = self.query.trim();
+            match profile::parse_input(q) {
+                Ok(p) if q.contains("tiktok.com") => p.username,
+                _ => q.to_string(),
+            }
         };
+        if profile::is_short_link(&q) {
+            return; // has its own card
+        }
         // Search and Enter replace a running as-you-type check.
         if q.is_empty() || (self.searching.is_some() && (!explicit || more || self.searched_web)) {
             return;
         }
         if !more {
             self.last_edit = None;
+        }
+        // The same search again asks the web again instead of repeating the saved answer.
+        if explicit && !more && self.searched_web && q == self.searched_query {
+            let _ = core.db(|d| d.cache_forget(&search::cache_key(&q)));
         }
         self.searched_query = q.clone();
         self.searched_web = explicit;
@@ -613,7 +660,6 @@ impl Gui {
     }
 
     /// Starts Docker + the SearXNG container when SearXNG is on and runs on this PC.
-    /// shortcut: only checked at launch; turning SearXNG on in Settings needs an app restart.
     fn start_docker(&mut self, ctx: &egui::Context) {
         let Some(core) = &self.core else { return };
         let s = &core.cfg.search.searxng;
@@ -674,17 +720,15 @@ impl Gui {
 
     fn poll_update(&mut self) {
         let Some(rx) = &self.update_rx else { return };
-        if let Ok(r) = rx.try_recv() {
+        if let Ok((r, versions)) = rx.try_recv() {
             self.update_rx = None;
+            self.logged_in = crate::login::saved();
             self.update_msg = Some(match r {
                 Ok(m) => (true, m),
                 Err(e) => (false, e),
             });
-            if let Some(core) = &self.core {
-                let t = core.tools.clone();
-                if let Ok(v) = self.rt.block_on(t.versions()) {
-                    self.versions = v;
-                }
+            if let Some(v) = versions {
+                self.versions = v;
             }
         }
     }
@@ -703,6 +747,7 @@ fn apply_theme(ctx: &egui::Context) {
     v.hyperlink_color = CYAN;
     v.widgets.inactive.weak_bg_fill = Color32::from_rgb(38, 38, 44);
     v.widgets.inactive.bg_fill = Color32::from_rgb(38, 38, 44);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, OUTLINE);
     v.widgets.hovered.weak_bg_fill = Color32::from_rgb(52, 52, 60);
     v.widgets.active.weak_bg_fill = Color32::from_rgb(64, 64, 72);
     for w in [
@@ -740,14 +785,14 @@ fn primary(text: &str) -> egui::Button<'static> {
             .color(Color32::WHITE)
             .strong(),
     )
-    .fill(ACCENT)
+    .fill(ACCENT_FILL)
+    .stroke(Stroke::NONE)
     .min_size(vec2(0.0, 32.0))
 }
 
 fn secondary(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_string()).color(Color32::WHITE))
-        .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0, OUTLINE))
         .min_size(vec2(0.0, 32.0))
 }
 
@@ -845,16 +890,45 @@ fn avatar(ui: &mut egui::Ui, name: &str, size: f32) {
     );
 }
 
-fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+/// Paints a ring around whatever the Tab key has reached: the buttons' own colors hide egui's.
+fn focus_ring(ctx: &egui::Context) {
+    let Some(r) = ctx
+        .memory(|m| m.focused())
+        .and_then(|id| ctx.read_response(id))
+    else {
+        return;
+    };
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("focus-ring"),
+    ))
+    .rect_stroke(
+        r.interact_rect.expand(2.0),
+        CornerRadius::same(8),
+        Stroke::new(2.0, Color32::WHITE),
+        egui::StrokeKind::Outside,
+    );
+}
+
+/// A checkbox whose meaning is clear from its place on screen, named for screen readers.
+fn check(ui: &mut egui::Ui, on: &mut bool, name: &str) {
+    let resp = ui.checkbox(on, "");
+    let on = *on;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, name));
+}
+
+fn toggle(ui: &mut egui::Ui, on: &mut bool, name: &str) -> egui::Response {
     let size = vec2(42.0, 22.0);
     let (rect, mut resp) = ui.allocate_exact_size(size, egui::Sense::click());
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
+    let (is_on, enabled) = (*on, ui.is_enabled());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, enabled, is_on, name));
     let t = ui.ctx().animate_bool_responsive(resp.id, *on);
     let r = rect.height() / 2.0;
-    let bg = if *on { ACCENT } else { Color32::from_gray(70) };
+    let bg = if *on { ACCENT_FILL } else { OUTLINE };
     ui.painter().rect_filled(rect, CornerRadius::same(11), bg);
     let cx = egui::lerp((rect.left() + r)..=(rect.right() - r), t);
     ui.painter()
@@ -864,7 +938,7 @@ fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 
 fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
     egui::Frame::new()
-        .fill(color.linear_multiply(0.25))
+        .fill(color.gamma_multiply(0.15))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(10, 3))
         .show(ui, |ui| {
@@ -879,7 +953,7 @@ fn status_badge(ui: &mut egui::Ui, s: Status) {
         Status::Scanning => ("Scanning", CYAN),
         Status::Downloading => ("Downloading", CYAN),
         Status::Done => ("Completed", GREEN),
-        Status::Failed => ("Failed", ACCENT),
+        Status::Failed => ("Failed", ACCENT_TEXT),
         Status::Cancelled => ("Cancelled", AMBER),
     };
     badge(ui, t, c);
@@ -953,12 +1027,23 @@ impl eframe::App for Gui {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        // Stopping downloads and Docker takes a while: do it without a frozen window.
-        if ctx.input(|i| i.viewport().close_requested()) {
+    /// Not in `ui`, which is skipped while the window is minimized.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if (self.running.is_some() || self.update_rx.is_some()) && !self.quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            self.ask_quit = true;
+        } else {
+            // Stopping downloads and Docker takes a while: do it without a frozen window.
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         self.drain_events();
         self.poll_search();
         self.poll_resolve();
@@ -1010,10 +1095,44 @@ impl eframe::App for Gui {
                         Page::About => self.about(ui),
                     });
             });
+        if self.ask_quit {
+            self.quit_dialog(&ctx);
+        }
+        focus_ring(&ctx);
     }
 }
 
 impl Gui {
+    fn quit_dialog(&mut self, ctx: &egui::Context) {
+        let dialog = egui::Modal::new(egui::Id::unique("quit")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.label(
+                RichText::new("Stop and close?")
+                    .size(17.0)
+                    .strong()
+                    .color(Color32::WHITE),
+            );
+            ui.label(if self.running.is_some() {
+                "Videos are still downloading. Unfinished ones continue next time."
+            } else {
+                "An update or login is still running."
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(primary("Keep working")).clicked() {
+                    self.ask_quit = false;
+                }
+                if ui.add(secondary("Stop and close")).clicked() {
+                    self.quit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        });
+        if dialog.should_close() {
+            self.ask_quit = false;
+        }
+    }
+
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if let Some(t) = &self.logo {
@@ -1047,9 +1166,10 @@ impl Gui {
                 text.push_str("  ●");
             }
             let b = egui::Button::new(RichText::new(text).color(Color32::WHITE).size(15.0))
-                .fill(if sel { ACCENT } else { Color32::TRANSPARENT })
                 .stroke(Stroke::NONE)
+                .frame_when_inactive(sel)
                 .min_size(vec2(ui.available_width(), 34.0));
+            let b = if sel { b.fill(ACCENT_FILL) } else { b };
             if ui.add(b.right_text("")).clicked() {
                 self.page = page;
                 if page == Page::History {
@@ -1169,6 +1289,7 @@ impl Gui {
                     })
                     .response
                     .interact(egui::Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
                 if resp.hovered() {
                     ui.painter().rect_stroke(
                         resp.rect,
@@ -1181,7 +1302,10 @@ impl Gui {
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
-                    self.page = page;
+                    match page {
+                        Page::Downloads => self.show_queue(),
+                        _ => self.page = page,
+                    }
                 }
                 ui.add_space(gap - 8.0);
             }
@@ -1200,7 +1324,22 @@ impl Gui {
                 ))
                 .color(MUTED),
             );
+            self.old_yt_dlp_note(ui);
         });
+    }
+
+    fn old_yt_dlp_note(&self, ui: &mut egui::Ui) {
+        let today = crate::db::now().div_euclid(86_400);
+        if let Some(age) = tools::yt_dlp_age_days(&self.versions.0, today)
+            && age > tools::YTDLP_MAX_AGE_DAYS
+        {
+            ui.label(
+                RichText::new(format!(
+                    "yt-dlp, the download tool, is {age} days old. If downloads fail, update it in Settings → Updater."
+                ))
+                .color(AMBER),
+            );
+        }
     }
 
     // ---------------- Search ----------------
@@ -1222,8 +1361,8 @@ impl Gui {
         ui.horizontal(|ui| {
             let te = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("username, display name, @username or profile URL")
-                    .desired_width(ui.available_width() - 110.0)
+                    .hint_text("username, display name, @username or profile link")
+                    .desired_width(ui.available_width() - 98.0)
                     .min_size(vec2(0.0, 32.0)),
             );
             if te.changed() {
@@ -1231,7 +1370,10 @@ impl Gui {
             }
             let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if (ui
-                .add_enabled(!web_busy && any_provider, primary("Search"))
+                .add_enabled(
+                    !web_busy && any_provider,
+                    primary("Search").min_size(vec2(90.0, 32.0)),
+                )
                 .clicked()
                 || enter)
                 && !web_busy
@@ -1269,9 +1411,9 @@ impl Gui {
                             }
                             self.start(ctx, false);
                         }
-                        if ui.add(secondary("＋  Add to queue")).clicked() {
+                        if ui.add(secondary("+  Add to queue")).clicked() {
                             self.add_profiles(vec![p.clone()]);
-                            self.page = Page::Downloads;
+                            self.show_queue();
                         }
                     });
                 });
@@ -1294,11 +1436,11 @@ impl Gui {
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .add_enabled(self.resolving.is_none(), primary("＋  Add to queue"))
+                            .add_enabled(self.resolving.is_none(), primary("+  Add to queue"))
                             .clicked()
                         {
                             self.resolve_links(ctx, vec![q.clone()]);
-                            self.page = Page::Downloads;
+                            self.show_queue();
                         }
                     });
                 });
@@ -1325,8 +1467,8 @@ impl Gui {
         if !any_provider {
             card().show(ui, |ui| {
                 ui.label(RichText::new("Name search isn't set up").strong().color(AMBER));
-                ui.label("yt-dlp can't search TikTok, so name search uses free providers only: SearXNG (free, self-hostable), Tavily's free plan or Apify's Free plan. No paid plan or card is ever used. Set one up in Settings → Search.");
-                ui.label("An exact @username or profile URL works right now without any of them.");
+                ui.label("Searching by name needs a one-time setup. It is free and never needs a card.");
+                ui.label("You don't need it to download: type an exact @username or paste a profile link above.");
                 if ui.add(secondary("⚙  Search settings")).clicked() {
                     self.page = Page::Settings;
                     self.settings_tab = SettingsTab::Search;
@@ -1408,36 +1550,41 @@ impl Gui {
                 if sel { 1.5 } else { 1.0 },
                 if sel { ACCENT } else { BORDER },
             ));
-            let resp = frame
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        profile_photo(ui, &p.username, 38.0, &ready);
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(p.display_name.as_deref().unwrap_or(&p.username))
+            // The click area goes behind the contents, so the link and checkbox get their own clicks.
+            let resp = ui
+                .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    frame.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            profile_photo(ui, &p.username, 38.0, &ready);
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            p.display_name.as_deref().unwrap_or(&p.username),
+                                        )
                                         .strong()
                                         .color(Color32::WHITE),
-                                );
-                                if p.verified == Some(true) {
-                                    ui.label(RichText::new("✔").color(CYAN));
-                                }
+                                    );
+                                    if p.verified == Some(true) {
+                                        ui.label(RichText::new("✔").color(CYAN));
+                                    }
+                                });
+                                ui.label(RichText::new(format!("@{}", p.username)).color(MUTED));
                             });
-                            ui.label(RichText::new(format!("@{}", p.username)).color(MUTED));
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.checkbox(&mut self.checked[i], "");
-                            ui.label(format!(
-                                "{} Followers  |  {} Videos",
-                                fmt_count(p.follower_count),
-                                fmt_count(p.video_count)
-                            ));
-                            ui.hyperlink_to("open", &p.profile_url);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                check(ui, &mut self.checked[i], &format!("Select @{}", p.username));
+                                ui.label(format!(
+                                    "{} Followers  |  {} Videos",
+                                    fmt_count(p.follower_count),
+                                    fmt_count(p.video_count)
+                                ));
+                                ui.hyperlink_to("View on TikTok", &p.profile_url);
+                            });
                         });
                     });
                 })
-                .response
-                .interact(egui::Sense::click());
+                .response;
             if resp.clicked() {
                 self.checked[i] = !self.checked[i];
             }
@@ -1453,11 +1600,11 @@ impl Gui {
                 .collect();
             let n = picked.len();
             if ui
-                .add_enabled(n > 0, secondary(&format!("＋  Add {n} to queue")))
+                .add_enabled(n > 0, secondary(&format!("+  Add {n} to queue")))
                 .clicked()
             {
                 self.add_profiles(picked.clone());
-                self.page = Page::Downloads;
+                self.show_queue();
             }
             if ui
                 .add_enabled(
@@ -1497,12 +1644,22 @@ impl Gui {
                 {
                     self.start(ctx, false);
                 }
-                if ui
-                    .add_enabled(!self.queue.is_empty(), secondary("🗑  Clear All"))
-                    .clicked()
-                {
-                    self.queue.clear();
-                    self.save_queue();
+                let label = if self.confirm_clear {
+                    "Really clear the list?"
+                } else {
+                    "🗑  Clear list"
+                };
+                let clear = ui
+                    .add_enabled(!self.queue.is_empty(), secondary(label))
+                    .on_hover_text("Empties this list. Downloaded videos are kept.");
+                if clear.clicked() {
+                    if self.confirm_clear {
+                        self.queue.clear();
+                        self.save_queue();
+                    }
+                    self.confirm_clear = !self.confirm_clear;
+                } else if clear.clicked_elsewhere() {
+                    self.confirm_clear = false;
                 }
             });
         });
@@ -1512,11 +1669,14 @@ impl Gui {
                 let te = ui.add(
                     egui::TextEdit::singleline(&mut self.add_input)
                         .hint_text("@username, profile link or video link  (several: separate with spaces)")
-                        .desired_width(ui.available_width() - 110.0)
+                        .desired_width(ui.available_width() - 98.0)
                         .min_size(vec2(0.0, 32.0)),
                 );
                 let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.add(primary("＋ Add")).clicked() || enter {
+                // A second share link has to wait until the first one is opened.
+                let free = self.resolving.is_none();
+                let add = primary("+ Add").min_size(vec2(90.0, 32.0));
+                if (ui.add_enabled(free, add).clicked() || enter) && free {
                     match parse_many(&self.add_input) {
                         Ok((ps, share)) => {
                             self.add_profiles(ps);
@@ -1555,48 +1715,53 @@ impl Gui {
             .unwrap_or_default();
         let mut remove = None;
         card().show(ui, |ui| {
-            egui::Grid::new("queue")
-                .num_columns(6)
-                .spacing(vec2(18.0, 10.0))
-                .striped(true)
-                .show(ui, |ui| {
-                    for h in ["", "#", "Profile", "Videos", "Output Folder", "Status"] {
-                        ui.label(RichText::new(h).color(MUTED).strong());
-                    }
-                    ui.label("");
-                    ui.end_row();
-                    let mut changed = false;
-                    for (i, q) in self.queue.iter_mut().enumerate() {
-                        changed |= ui.checkbox(&mut q.selected, "").changed();
-                        ui.label((i + 1).to_string());
-                        ui.horizontal(|ui| {
-                            avatar(ui, &q.profile.username, 26.0);
-                            ui.label(
-                                RichText::new(format!("@{}", q.profile.username))
-                                    .color(Color32::WHITE),
-                            );
-                        });
-                        ui.label(q.found.map(|f| f.to_string()).unwrap_or_else(|| "—".into()));
-                        let dir = out_root.join(folder_name(&q.profile.username));
-                        if ui
-                            .link(format!("output\\{}\\", folder_name(&q.profile.username)))
-                            .on_hover_text(dir.display().to_string())
-                            .clicked()
-                        {
-                            open_folder(&dir);
+            ui.set_min_width(ui.available_width());
+            egui::ScrollArea::horizontal().show(ui, |ui| {
+                egui::Grid::new("queue")
+                    .num_columns(7)
+                    .spacing(vec2(18.0, 10.0))
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for h in ["", "#", "Profile", "Videos", "Output Folder", "Status"] {
+                            ui.label(RichText::new(h).color(MUTED).strong());
                         }
-                        status_badge(ui, q.status);
-                        if ui
-                            .small_button("✖")
-                            .on_hover_text("Remove from queue")
-                            .clicked()
-                        {
-                            remove = Some(i);
-                        }
+                        ui.label("");
                         ui.end_row();
-                    }
-                    let _ = changed;
-                });
+                        for (i, q) in self.queue.iter_mut().enumerate() {
+                            check(
+                                ui,
+                                &mut q.selected,
+                                &format!("Download @{}", q.profile.username),
+                            );
+                            ui.label((i + 1).to_string());
+                            ui.horizontal(|ui| {
+                                avatar(ui, &q.profile.username, 26.0);
+                                ui.label(
+                                    RichText::new(format!("@{}", q.profile.username))
+                                        .color(Color32::WHITE),
+                                );
+                            });
+                            ui.label(q.found.map(|f| f.to_string()).unwrap_or_else(|| "—".into()));
+                            let dir = out_root.join(folder_name(&q.profile.username));
+                            if ui
+                                .link(format!("output\\{}\\", folder_name(&q.profile.username)))
+                                .on_hover_text(dir.display().to_string())
+                                .clicked()
+                            {
+                                open_folder(&dir);
+                            }
+                            status_badge(ui, q.status);
+                            if ui
+                                .small_button("Remove")
+                                .on_hover_text("Remove from queue")
+                                .clicked()
+                            {
+                                remove = Some(i);
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
         });
         if let Some(i) = remove {
             self.queue.remove(i);
@@ -1605,7 +1770,17 @@ impl Gui {
     }
 
     fn progress_view(&mut self, ui: &mut egui::Ui) {
-        let active: Vec<&QueueItem> = self.queue.iter().filter(|q| q.selected).collect();
+        // Profiles added during the run are still Ready: they aren't part of it.
+        let active: Vec<&QueueItem> = self
+            .queue
+            .iter()
+            .filter(|q| q.status != Status::Ready)
+            .collect();
+        let added = self
+            .queue
+            .iter()
+            .filter(|q| q.selected && q.status == Status::Ready)
+            .count();
         ui.horizontal(|ui| {
             page_header(
                 ui,
@@ -1713,7 +1888,7 @@ impl Gui {
                             detail.push_str(&format!("  •  {} failed", q.failed));
                         }
                         if !q.complete {
-                            detail.push_str("  •  discovery incomplete");
+                            detail.push_str("  •  TikTok did not show every post");
                         }
                         ui.label(RichText::new(detail).color(MUTED));
                         if let Some(e) = &q.error {
@@ -1723,9 +1898,17 @@ impl Gui {
                 });
             });
         }
+        if added > 0 {
+            ui.label(
+                RichText::new(format!(
+                    "{added} more in the queue. Press Start again when this download finishes."
+                ))
+                .color(AMBER),
+            );
+        }
         if !self.jobs.is_empty() {
             ui.add_space(4.0);
-            ui.label(RichText::new("Active jobs").strong());
+            ui.label(RichText::new("Downloading now").strong());
             for (id, j) in &self.jobs {
                 ui.horizontal(|ui| {
                     ui.label(
@@ -1797,6 +1980,8 @@ impl Gui {
             ("⚠", ACCENT, "Finished with Errors")
         } else if f.incomplete {
             ("⚠", AMBER, "Finished, Some Videos Not Listed")
+        } else if f.totals.unavailable > 0 {
+            ("⚠", AMBER, "Finished, Some Videos Not Available")
         } else {
             ("✔", GREEN, "Download Completed")
         };
@@ -1833,14 +2018,15 @@ impl Gui {
         ui.add_space(18.0);
         let t = &f.totals;
         let tiles = [
-            ("🎞", t.verified + t.already, "Total Videos", Color32::WHITE),
             ("✔", t.verified, "Downloaded", GREEN),
-            ("⊖", t.already + t.nonvideo, "Skipped", MUTED),
+            ("⊖", t.already, "Already had", MUTED),
+            ("⚠", t.unavailable, "Not available", AMBER),
             ("✖", t.failed, "Failed", ACCENT),
         ];
         let w = 150.0;
-        ui.horizontal(|ui| {
-            ui.add_space(((ui.available_width() - (w + 16.0) * 4.0) / 2.0).max(0.0));
+        ui.horizontal_top(|ui| {
+            // Each card is 2 wider than `w` (its border), with a gap of 8.
+            ui.add_space(((ui.available_width() - (w + 10.0) * 4.0) / 2.0).max(0.0));
             for (icon, n, label, c) in tiles {
                 card().show(ui, |ui| {
                     ui.set_width(w - 28.0);
@@ -1868,20 +2054,38 @@ impl Gui {
                 ))
                 .color(MUTED),
             );
-            if t.nonvideo > 0 {
+            if t.unavailable > 0 {
                 ui.label(
                     RichText::new(format!(
-                        "{} posts were skipped because TikTok gave no video for them: photo posts, or videos that only play in TikTok's phone app.",
-                        t.nonvideo
+                        "{} posts could not be downloaded: TikTok's website gave no video file, or the post is private, removed or blocked. They are checked again next time.",
+                        t.unavailable
                     ))
                     .color(AMBER),
+                );
+            }
+            if t.nonvideo > 0 {
+                ui.label(
+                    RichText::new(format!("{} photo or live posts were skipped.", t.nonvideo))
+                        .color(MUTED),
+                );
+            }
+            if t.cancelled > 0 {
+                ui.label(
+                    RichText::new(format!("{} videos were not downloaded yet.", t.cancelled))
+                        .color(MUTED),
                 );
             }
         });
         ui.add_space(14.0);
         let folders = f.folders.clone();
+        let unfinished = t.failed + t.cancelled > 0;
+        let mut retry = false;
         ui.horizontal(|ui| {
-            ui.add_space(((ui.available_width() - 520.0) / 2.0).max(0.0));
+            let w = if unfinished { 690.0 } else { 460.0 };
+            ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+            if unfinished {
+                retry = ui.add(primary("↻  Try unfinished videos again")).clicked();
+            }
             if ui.add(secondary("📁  Open Output Folder")).clicked() {
                 match folders.as_slice() {
                     [one] => open_folder(one),
@@ -1892,7 +2096,7 @@ impl Gui {
                     }
                 }
             }
-            if ui.add(primary("☰  View History")).clicked() {
+            if ui.add(secondary("🕘  View History")).clicked() {
                 self.page = Page::History;
                 self.history_dirty = true;
             }
@@ -1902,6 +2106,9 @@ impl Gui {
         });
         ui.add_space(10.0);
         self.log_view(ui);
+        if retry {
+            self.start(&ui.ctx().clone(), true);
+        }
     }
 
     // ---------------- History ----------------
@@ -1946,72 +2153,81 @@ impl Gui {
             .trim_start_matches('@')
             .to_ascii_lowercase();
         card().show(ui, |ui| {
-            egui::Grid::new("history")
-                .num_columns(8)
-                .spacing(vec2(22.0, 10.0))
-                .striped(true)
-                .show(ui, |ui| {
-                    for h in [
-                        "Date & Time",
-                        "Profile",
-                        "New videos",
-                        "Already had",
-                        "Failed",
-                        "Size",
-                        "Status",
-                        "",
-                    ] {
-                        ui.label(RichText::new(h).color(MUTED).strong());
-                    }
-                    ui.end_row();
-                    for s in &self.history {
-                        if !filter.is_empty()
-                            && !s.profiles.iter().any(|(u, _)| u.contains(&filter))
-                        {
-                            continue;
-                        }
-                        ui.label(&s.started);
-                        ui.horizontal(|ui| match s.profiles.as_slice() {
-                            [] => {
-                                ui.label(RichText::new("—").color(MUTED));
-                            }
-                            [(u, _)] => {
-                                avatar(ui, u, 22.0);
-                                ui.label(format!("@{u}"));
-                            }
-                            many => {
-                                avatar(ui, &many[0].0, 22.0);
-                                ui.label(format!("@{} +{}", many[0].0, many.len() - 1));
-                            }
-                        });
-                        ui.label(s.verified.to_string());
-                        ui.label(s.already.to_string());
-                        ui.label(if s.failed > 0 {
-                            RichText::new(s.failed.to_string()).color(ACCENT)
-                        } else {
-                            RichText::new("0")
-                        });
-                        ui.label(human_bytes(s.bytes.max(0) as u64));
-                        let (t, c) = match s.status.as_str() {
-                            "completed" => ("Completed", GREEN),
-                            "cancelled" => ("Cancelled", AMBER),
-                            "incomplete" => ("Incomplete", AMBER),
-                            "interrupted" => ("Interrupted", AMBER),
-                            "running" => ("Running", CYAN),
-                            _ => ("Failed", ACCENT),
-                        };
-                        badge(ui, t, c);
-                        if let Some((_, dir)) = s.profiles.first()
-                            && ui
-                                .small_button("📁")
-                                .on_hover_text("Open output folder")
-                                .clicked()
-                        {
-                            open_folder(&core.paths.output.join(dir));
+            ui.set_min_width(ui.available_width());
+            egui::ScrollArea::horizontal().show(ui, |ui| {
+                egui::Grid::new("history")
+                    .num_columns(9)
+                    .spacing(vec2(22.0, 10.0))
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for h in [
+                            "Date & Time",
+                            "Profile",
+                            "New videos",
+                            "Already had",
+                            "Not available",
+                            "Failed",
+                            "Size",
+                            "Status",
+                            "",
+                        ] {
+                            ui.label(RichText::new(h).color(MUTED).strong());
                         }
                         ui.end_row();
-                    }
-                });
+                        for s in &self.history {
+                            if !filter.is_empty()
+                                && !s.profiles.iter().any(|(u, _)| u.contains(&filter))
+                            {
+                                continue;
+                            }
+                            ui.label(&s.started);
+                            ui.horizontal(|ui| match s.profiles.as_slice() {
+                                [] => {
+                                    ui.label(RichText::new("—").color(MUTED));
+                                }
+                                [(u, _)] => {
+                                    avatar(ui, u, 22.0);
+                                    ui.label(format!("@{u}"));
+                                }
+                                many => {
+                                    avatar(ui, &many[0].0, 22.0);
+                                    ui.label(format!("@{} +{}", many[0].0, many.len() - 1));
+                                }
+                            });
+                            ui.label(s.verified.to_string());
+                            ui.label(s.already.to_string());
+                            ui.label(if s.unavailable > 0 {
+                                RichText::new(s.unavailable.to_string()).color(AMBER)
+                            } else {
+                                RichText::new("0")
+                            });
+                            ui.label(if s.failed > 0 {
+                                RichText::new(s.failed.to_string()).color(ACCENT)
+                            } else {
+                                RichText::new("0")
+                            });
+                            ui.label(human_bytes(s.bytes.max(0) as u64));
+                            let (t, c) = match s.status.as_str() {
+                                "completed" => ("Completed", GREEN),
+                                "cancelled" => ("Cancelled", AMBER),
+                                "incomplete" => ("Incomplete", AMBER),
+                                "interrupted" => ("Interrupted", AMBER),
+                                "running" => ("Running", CYAN),
+                                _ => ("Failed", ACCENT_TEXT),
+                            };
+                            badge(ui, t, c);
+                            if let Some((_, dir)) = s.profiles.first()
+                                && ui
+                                    .small_button("Open")
+                                    .on_hover_text("Open output folder")
+                                    .clicked()
+                            {
+                                open_folder(&core.paths.output.join(dir));
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
         });
     }
 
@@ -2040,8 +2256,10 @@ impl Gui {
                     ] {
                         let sel = self.settings_tab == tab;
                         let b = egui::Button::new(RichText::new(label).color(Color32::WHITE))
-                            .fill(if sel { ACCENT } else { Color32::TRANSPARENT })
-                            .min_size(vec2(140.0, 30.0));
+                            .stroke(Stroke::NONE)
+                            .frame_when_inactive(sel)
+                            .min_size(vec2(150.0, 30.0));
+                        let b = if sel { b.fill(ACCENT_FILL) } else { b };
                         if ui.add(b).clicked() {
                             self.settings_tab = tab;
                         }
@@ -2049,7 +2267,7 @@ impl Gui {
                 });
             });
             card().show(ui, |ui| {
-                ui.set_width((ui.available_width() - 30.0).max(420.0));
+                ui.set_width(ui.available_width().max(420.0));
                 ui.vertical(|ui| {
                     match self.settings_tab {
                         SettingsTab::General => self.settings_general(ui),
@@ -2062,15 +2280,22 @@ impl Gui {
                         ui.add_space(12.0);
                         ui.separator();
                         ui.horizontal(|ui| {
-                            if ui.add(primary("💾  Save")).clicked() {
-                                self.save_settings(&core);
+                            let changed = self.edit != *core.cfg;
+                            if ui.add_enabled(changed, primary("💾  Save")).clicked() {
+                                self.save_settings(&core, ctx);
                             }
-                            if ui.add(secondary("Revert")).clicked() {
+                            if ui.add_enabled(changed, secondary("Undo changes")).clicked() {
                                 self.edit = (*core.cfg).clone();
                                 self.settings_msg = None;
                             }
+                            if changed && self.edit != *core.cfg {
+                                ui.label(RichText::new("Not saved yet").color(AMBER));
+                            }
                         });
-                        if let Some((ok, m)) = &self.settings_msg {
+                        let saved = self.edit == *core.cfg;
+                        if let Some((ok, m)) = &self.settings_msg
+                            && (saved || !ok || m.starts_with("Key"))
+                        {
                             ui.label(RichText::new(m).color(if *ok { GREEN } else { ACCENT }));
                         }
                     }
@@ -2097,8 +2322,8 @@ impl Gui {
         let d = &mut self.edit.download;
         Self::setting_row(
             ui,
-            "Concurrent Downloads",
-            "Number of videos to download at the same time (1 is gentlest)",
+            "Videos at the Same Time",
+            "More is faster, but TikTok may slow you down (1 is gentlest)",
             |ui| {
                 egui::ComboBox::from_id_salt("jobs")
                     .selected_text(d.max_concurrent_downloads.to_string())
@@ -2122,7 +2347,7 @@ impl Gui {
             "Videos Only",
             "Skip photo posts, carousels, audio-only posts and lives",
             |ui| {
-                toggle(ui, &mut d.video_only);
+                toggle(ui, &mut d.video_only, "Videos only");
             },
         );
         Self::setting_row(
@@ -2130,7 +2355,11 @@ impl Gui {
             "Skip Unknown Post Types",
             "Skip posts that can't be confirmed as videos",
             |ui| {
-                toggle(ui, &mut d.skip_unknown_post_types);
+                toggle(
+                    ui,
+                    &mut d.skip_unknown_post_types,
+                    "Skip unknown post types",
+                );
             },
         );
         Self::setting_row(
@@ -2138,15 +2367,17 @@ impl Gui {
             "Auto Skip Existing",
             "Skip videos that are already downloaded",
             |ui| {
-                toggle(ui, &mut d.skip_existing);
+                toggle(ui, &mut d.skip_existing, "Skip existing videos");
             },
         );
     }
 
     fn login_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let ready = self.update_rx.is_none() && self.running.is_none();
-        ui.horizontal(|ui| {
-            if !crate::login::saved() {
+        // Its own height: the sidebar lays out from the bottom up, where `horizontal` overlaps.
+        let row = vec2(ui.available_width(), 32.0);
+        ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+            if !self.logged_in {
                 if ui.add_enabled(ready, primary("Log in to TikTok")).clicked() {
                     self.start_update(ctx, crate::login::log_in());
                 }
@@ -2157,6 +2388,7 @@ impl Gui {
                         Ok(()) => (true, "Login removed from this PC.".into()),
                         Err(e) => (false, format!("Could not remove the login: {e}")),
                     });
+                    self.logged_in = crate::login::saved();
                 }
             }
         });
@@ -2169,7 +2401,7 @@ impl Gui {
         Self::setting_row(
             ui,
             "Network Retries",
-            "yt-dlp retries for each request and fragment",
+            "How often a broken connection is tried again",
             |ui| {
                 if ui
                     .add(egui::DragValue::new(&mut d.retries).range(0..=50))
@@ -2182,14 +2414,14 @@ impl Gui {
         Self::setting_row(
             ui,
             "Video Retries",
-            "Extra attempts per video after a failure (with backoff)",
+            "Extra attempts for a video that failed, with longer and longer pauses",
             |ui| {
                 ui.add(egui::DragValue::new(&mut d.job_retries).range(0..=20));
             },
         );
         Self::setting_row(
             ui,
-            "Start Spacing (ms)",
+            "Pause Between Videos (ms)",
             "Random pause between starting videos, to be gentle on TikTok",
             |ui| {
                 ui.add(
@@ -2207,17 +2439,17 @@ impl Gui {
         Self::setting_row(
             ui,
             "Verify Files",
-            "Check every finished file with FFprobe",
+            "Check that every finished file is a playable video",
             |ui| {
-                toggle(ui, &mut d.verify_files);
+                toggle(ui, &mut d.verify_files, "Verify files");
             },
         );
         Self::setting_row(
             ui,
             "Resume Partial Downloads",
-            "Continue .part files instead of starting over",
+            "Continue half-finished videos instead of starting over",
             |ui| {
-                toggle(ui, &mut d.resume);
+                toggle(ui, &mut d.resume, "Resume partial downloads");
             },
         );
         ui.add_space(8.0);
@@ -2236,6 +2468,12 @@ impl Gui {
         ui.label("Output folder (absolute, or relative to the program folder):");
         ui.add(
             egui::TextEdit::singleline(&mut self.edit.app.output_dir).desired_width(f32::INFINITY),
+        );
+        ui.label(
+            RichText::new(
+                "If you change this folder, videos in the old one are downloaded again unless you move them too.",
+            )
+            .color(MUTED),
         );
         if let Some(core) = &self.core
             && ui
@@ -2321,7 +2559,7 @@ impl Gui {
         ui.label(RichText::new(used).color(MUTED).size(12.5));
         if usage.exhausted {
             ui.label(
-                RichText::new("Marked as used up for this month, so it's skipped.")
+                RichText::new("Its free allowance was used up at the last search. It is checked again on the next one.")
                     .color(AMBER)
                     .size(12.5),
             );
@@ -2350,7 +2588,7 @@ impl Gui {
         msg: &mut Option<(bool, String)>,
     ) {
         let saved = search::secret(which).is_some();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(input)
                     .password(true)
@@ -2388,7 +2626,7 @@ impl Gui {
             "Always on. Paid plans, pay-as-you-go and overages are never used; a provider is skipped when its free plan can't be confirmed.",
             |ui| {
                 let mut on = search::FREE_ONLY;
-                ui.add_enabled_ui(false, |ui| toggle(ui, &mut on))
+                ui.add_enabled_ui(false, |ui| toggle(ui, &mut on, "Free-only mode"))
                     .response
                     .on_disabled_hover_text("Free-only mode can't be turned off");
             },
@@ -2429,8 +2667,8 @@ impl Gui {
         let on = self.edit.search.searxng.enabled;
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            Self::setting_row(ui, "1. SearXNG", "Free and unlimited. Use your own instance (e.g. Docker on http://localhost:8080) with `json` added to search.formats.", |ui| {
-                toggle(ui, &mut self.edit.search.searxng.enabled);
+            Self::setting_row(ui, "1. SearXNG", "Free and unlimited. Use your own instance (e.g. Docker on http://localhost:8080) with `json` added to search.formats. Name the container searxng, so the app can start it for you.", |ui| {
+                toggle(ui, &mut self.edit.search.searxng.enabled, "SearXNG");
             });
             ui.add(
                 egui::TextEdit::singleline(&mut self.edit.search.searxng.url)
@@ -2445,7 +2683,7 @@ impl Gui {
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             Self::setting_row(ui, "2. Tavily (free plan)", "1,000 free credits a month, no card. Used only on the free Researcher plan with pay-as-you-go off. 1 credit per search.", |ui| {
-                toggle(ui, &mut self.edit.search.tavily.enabled);
+                toggle(ui, &mut self.edit.search.tavily.enabled, "Tavily");
             });
             Self::secret_row(ui, search::TAVILY_SECRET, &mut self.tavily_key, "tvly-… API key", &mut self.settings_msg);
             Self::setting_row(ui, "Monthly credit cap", "Stops before the free allowance runs out", |ui| {
@@ -2462,7 +2700,7 @@ impl Gui {
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             Self::setting_row(ui, "3. Apify (Free plan)", "$5 free usage a month, no card; the Free plan pauses instead of billing. Gives follower counts and avatars. Each run is capped.", |ui| {
-                toggle(ui, &mut self.edit.search.apify.enabled);
+                toggle(ui, &mut self.edit.search.apify.enabled, "Apify");
             });
             Self::secret_row(ui, search::APIFY_SECRET, &mut self.apify_key, "apify_api_… token", &mut self.settings_msg);
             let a = &mut self.edit.search.apify;
@@ -2498,17 +2736,6 @@ impl Gui {
             if busy {
                 ui.spinner();
             }
-            let period = crate::db::usage_period();
-            if let Some(core) = &self.core
-                && ui
-                    .add(secondary("Re-enable used-up providers"))
-                    .on_hover_text("Use after a provider's free allowance renews")
-                    .clicked()
-            {
-                for id in ["tavily", "apify"] {
-                    let _ = core.db(|d| d.clear_exhausted(id, &period));
-                }
-            }
         });
     }
 
@@ -2519,8 +2746,14 @@ impl Gui {
     ) {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
+        let tools = self.core.as_ref().map(|c| c.tools.clone());
         self.rt.spawn(async move {
-            let _ = tx.send(job.await.map_err(|e| format!("{e:#}")));
+            let r = job.await.map_err(|e| format!("{e:#}"));
+            let versions = match tools {
+                Some(t) => t.versions().await.ok(),
+                None => None,
+            };
+            let _ = tx.send((r, versions));
             ctx.request_repaint();
         });
         self.update_rx = Some(rx);
@@ -2539,6 +2772,7 @@ impl Gui {
         ui.add_space(6.0);
         ui.separator();
         ui.label(format!("yt-dlp: {}", self.versions.0));
+        self.old_yt_dlp_note(ui);
         ui.label(RichText::new("TikTok changes often. If downloads start failing, update yt-dlp. The previous version is restored automatically if the update fails.").color(MUTED));
         ui.add_space(6.0);
         if ui.add_enabled(ready, primary("↻  Update yt-dlp")).clicked()
@@ -2567,7 +2801,7 @@ impl Gui {
         }
     }
 
-    fn save_settings(&mut self, core: &App) {
+    fn save_settings(&mut self, core: &App, ctx: &egui::Context) {
         if let Err(e) = self.edit.validate() {
             self.settings_msg = Some((false, e.to_string()));
             return;
@@ -2584,6 +2818,9 @@ impl Gui {
         if let Some(c) = &mut self.core {
             c.cfg = Arc::new(self.edit.clone());
             c.paths = Arc::new(paths);
+        }
+        if matches!(self.docker, None | Some(Some(Err(_)))) {
+            self.start_docker(ctx); // SearXNG may just have been turned on
         }
         self.settings_msg = Some((
             true,

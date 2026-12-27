@@ -780,9 +780,12 @@ pub async fn search_chain(
             .lock()
             .ok()
             .and_then(|d| d.cache_get(&key, max_age).ok().flatten())
-            && let Ok(profiles) = serde_json::from_str::<Vec<ProfileSummary>>(&json)
+            && let Ok((profiles, next_cursor)) = serde_json::from_str(&json)
         {
-            res.page.profiles = profiles;
+            res.page = SearchPage {
+                profiles,
+                next_cursor,
+            };
             res.source = Some(format!("cache ({src}, under {}h old)", cfg.cache_hours));
             return res;
         }
@@ -801,11 +804,6 @@ pub async fn search_chain(
             .ok()
             .and_then(|d| d.usage(p.id(), &period).ok())
             .unwrap_or_default();
-        if used.exhausted {
-            res.notes
-                .push(format!("{}: free quota used up this month", p.label()));
-            continue;
-        }
         if let Some(cap) = p.monthly_cap()
             && used.units + cost > cap + 1e-9
         {
@@ -824,29 +822,52 @@ pub async fn search_chain(
             res.notes.push(format!("{}: {e}", p.label()));
             continue;
         }
+        if used.exhausted {
+            let _ = db.lock().map(|d| d.clear_exhausted(p.id(), &period));
+        }
         let r = search_with_retry(p.as_ref(), query, inner).await;
+        // A timeout or unreadable answer may still have used credit; a refusal didn't.
+        let refused = matches!(
+            r,
+            Err(SearchError::Forbidden(_)
+                | SearchError::RateLimited(_)
+                | SearchError::QuotaExhausted(_)
+                | SearchError::NotFree(_))
+        );
         if cost > 0.0 || r.is_ok() {
             let _ = db
                 .lock()
-                .map(|d| d.add_usage(p.id(), &period, if r.is_ok() { cost } else { 0.0 }));
+                .map(|d| d.add_usage(p.id(), &period, if refused { 0.0 } else { cost }));
         }
         match r {
             Ok(page) if !page.profiles.is_empty() => {
+                let next_cursor = page.next_cursor.map(|c| format!("{}:{c}", p.id()));
                 if cursor.is_none()
-                    && let Ok(json) = serde_json::to_string(&page.profiles)
+                    && let Ok(json) = serde_json::to_string(&(&page.profiles, &next_cursor))
                 {
                     let _ = db.lock().map(|d| d.cache_put(&key, p.label(), &json));
                 }
                 res.source = Some(p.label().to_string());
                 res.page = SearchPage {
                     profiles: page.profiles,
-                    next_cursor: page.next_cursor.map(|c| format!("{}:{c}", p.id())),
+                    next_cursor,
                 };
                 return res;
             }
-            Ok(_) => res
-                .notes
-                .push(format!("{}: no TikTok profiles found", p.label())),
+            Ok(page) => {
+                res.notes
+                    .push(if cursor.is_some() && page.next_cursor.is_some() {
+                        "No new accounts on that page. Press \"Load more\" to try the next one."
+                            .into()
+                    } else {
+                        format!("{}: no TikTok profiles found", p.label())
+                    });
+                if cursor.is_some() {
+                    // An empty page in the middle: let "Load more" go on to the next one.
+                    res.source = Some(p.label().to_string());
+                    res.page.next_cursor = page.next_cursor.map(|c| format!("{}:{c}", p.id()));
+                }
+            }
             Err(e) => {
                 if matches!(e, SearchError::QuotaExhausted(_)) {
                     let _ = db.lock().map(|d| d.mark_exhausted(p.id(), &period));
@@ -1054,6 +1075,7 @@ mod tests {
         // Second identical search is served from cache without calling providers.
         let r = search_chain(&providers, &db, &cfg(), "mock alex", None, true).await;
         assert!(r.source.unwrap().starts_with("cache"));
+        assert_eq!(r.page.next_cursor.as_deref(), Some("apify:2"));
         // Paging stays on the provider that answered.
         let r = search_chain(&providers, &db, &cfg(), "mock alex", Some("apify:2"), true).await;
         assert_eq!(r.page.profiles[0].username, "mock_alex2");
@@ -1090,14 +1112,18 @@ mod tests {
             cost: 1.0,
             ..mock("tavily")
         })];
-        search_chain(&gone, &db, &cfg(), "a", None, true).await;
-        assert!(
+        let exhausted = || {
             db.lock()
                 .unwrap()
                 .usage("tavily", &crate::db::usage_period())
                 .unwrap()
                 .exhausted
-        );
+        };
+        search_chain(&gone, &db, &cfg(), "a", None, true).await;
+        assert!(exhausted());
+        // Once the provider confirms free allowance again, it is used again.
+        let r = search_chain(&paid, &db, &cfg(), "a", None, true).await;
+        assert!(r.source.is_some() && !exhausted());
     }
 
     /// One-shot local HTTP server: returns the request line it saw.
